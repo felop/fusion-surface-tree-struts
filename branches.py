@@ -90,7 +90,8 @@ def P3(p):
 def sample_face(face, n, rng):
     """n points aléatoires (x, y, z) sur la face, par rejet dans l'espace UV."""
     ev = face.evaluator
-    ok, pmin, pmax = ev.getParameterExtents()
+    rng_uv = ev.parametricRange()          # BoundingBox2D en (u, v)
+    pmin, pmax = rng_uv.minPoint, rng_uv.maxPoint
     pts = []
     tries = 0
     while len(pts) < n and tries < n * 50:
