@@ -1,31 +1,29 @@
 # -*- coding: utf-8 -*-
 """
 Fusion 360 - Branches entre deux faces : points répartis par relaxation de Lloyd
-(type Voronoï), appariés par l'intersection de deux cônes.
+(type Voronoï), appariés par l'intersection de deux cônes, puis branches lisses
+(surface de révolution à profil spline évasé, asymétrique bas / haut).
 
 Usage : Utilitaires > Scripts et compléments > Créer un script (Python), remplacer
 le contenu du .py par celui-ci, exécuter. Une boîte de dialogue s'ouvre.
 
-Principe
-  1. Chaque face reçoit n = densité x aire points, répartis par Lloyd discret.
-  2. Pour chaque point de départ P (sur A, puis sur B), les candidats Q sont les
-     points de l'autre face situés dans l'intersection de deux cônes de sommet P :
-       - cône "normal"  : axe = normale à la surface en P, orientée vers l'autre
-                          face, demi-angle = ANGLE NORMAL ;
-       - cône "impression" : axe = sens d'impression (arête sélectionnée, éventuel
-                          Flip), sommet en bas donc ouvert vers le haut,
-                          demi-angle = ANGLE IMPRESSION.
-     Q est donc toujours au-dessus de P (pas de surplomb au-delà de l'angle).
-  3. Un candidat est retenu (le plus proche, ou aléatoire). Les doublons A->B / B->A
-     sont fusionnés ; un même point peut servir à plusieurs branches.
-  4. Les branches sont créées en cylindres (provisoire) et, en option, en points de
-     construction.
+Appariement
+  Pour chaque point de départ P, les candidats Q de l'autre face sont dans
+  l'intersection de deux cônes de sommet P :
+    - cône "normal"     : axe = normale à la surface en P, demi-angle = ANGLE NORMAL
+    - cône "impression" : axe = sens d'impression (arête + Flip), ouvert vers le haut,
+                          demi-angle = ANGLE IMPRESSION
 
-Les deux sens (A->B et B->A) sont toujours évalués : si les deux faces contiennent
-le sens d'impression (parois verticales), des branches partent des deux côtés ;
-sinon la contrainte "au-dessus de P" ne laisse que le sens montant.
-Une intersection non vide exige : angle(normale, sens d'impression) <= somme des
-deux demi-angles.
+Géométrie d'une branche (axe = segment P-Q, révolution)
+  Rayon r0 au milieu. À chaque extrémité, un évasement de profil elliptique
+  (spline) de rayon supplémentaire dR et de longueur axiale L :
+        s = L (1 - cos t),   r = r0 + dR (1 - sin t),   t dans [0, pi/2]
+  L >> dR  -> évasement long et progressif ; L = dR -> congé circulaire.
+  Bas (début d'impression) et haut ont chacun leurs (dR, L).
+  Chaque évasement est prolongé dans la matière par un cylindre d'enfoncement,
+  de profondeur R*tan(inclinaison par rapport à la normale) + enfoncement
+  supplémentaire, pour que le disque de base traverse la face même si la
+  branche est inclinée.
 
 Unités internes de l'API : centimètres (longueurs), radians (angles).
 """
@@ -43,9 +41,20 @@ N_ITER = 30               # itérations max de Lloyd
 TOL_CM = 1e-4             # arrêt si le plus grand déplacement < TOL_CM
 MODE_NEAREST = 'Plus proche'
 MODE_RANDOM = 'Aléatoire'
+MIN_DR = 0.005            # cm : en dessous, pas d'évasement
+MIN_L = 0.01              # cm
+PROFILE_PTS = 16          # points de la spline de profil
+MAX_TILT_COS = 0.2        # borne de l'inclinaison prise en compte (~78 deg)
 
 handlers = []             # références conservées pour éviter le ramasse-miettes
 _preview = [None]         # groupe de graphiques temporaires (flèche du sens d'impression)
+
+
+def log(msg):
+    try:
+        adsk.core.Application.get().log(msg)
+    except Exception:
+        pass
 
 
 # ---------------------------------------------------------------- vecteurs
@@ -55,6 +64,14 @@ def tup(p):
 
 def sub(a, b):
     return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
+
+
+def add(a, b):
+    return (a[0] + b[0], a[1] + b[1], a[2] + b[2])
+
+
+def mul(a, k):
+    return (a[0] * k, a[1] * k, a[2] * k)
 
 
 def dot(a, b):
@@ -86,7 +103,11 @@ def P3(p):
     return adsk.core.Point3D.create(p[0], p[1], p[2])
 
 
-# ---------------------------------------------------------------- géométrie
+def V3(v):
+    return adsk.core.Vector3D.create(v[0], v[1], v[2])
+
+
+# ---------------------------------------------------------------- géométrie des faces
 def sample_face(face, n, rng):
     """n points aléatoires (x, y, z) sur la face, par rejet dans l'espace UV."""
     ev = face.evaluator
@@ -196,6 +217,7 @@ def pick(P, n, targets, u, cos_n, cos_p, mode, rng):
 
 
 def compute_branches(faceA, faceB, u, density, ang_n, ang_p, mode, seed):
+    """Branches = liste de (P, Q, nP, nQ) ; P = sommet du cône (extrémité basse)."""
     rng = random.Random(seed)
     cA = tup(faceA.centroid)
     cB = tup(faceB.centroid)
@@ -206,8 +228,8 @@ def compute_branches(faceA, faceB, u, density, ang_n, ang_p, mode, seed):
 
     branches = {}
     orphans = {'A': 0, 'B': 0}
-    for tag, sP, sN, tag2, tP in (('A', ptsA, nrmA, 'B', ptsB),
-                                  ('B', ptsB, nrmB, 'A', ptsA)):
+    for tag, sP, sN, tag2, tP, tN in (('A', ptsA, nrmA, 'B', ptsB, nrmB),
+                                      ('B', ptsB, nrmB, 'A', ptsA, nrmA)):
         for i in range(len(sP)):
             j = pick(sP[i], sN[i], tP, u, cos_n, cos_p, mode, rng)
             if j is None:
@@ -215,7 +237,7 @@ def compute_branches(faceA, faceB, u, density, ang_n, ang_p, mode, seed):
                 continue
             key = frozenset(((tag, i), (tag2, j)))
             if key not in branches:
-                branches[key] = (sP[i], tP[j])
+                branches[key] = (sP[i], tP[j], sN[i], tN[j])
     return {'nA': len(ptsA), 'nB': len(ptsB), 'branches': list(branches.values()),
             'orphans': orphans, 'capped': capA or capB}
 
@@ -234,75 +256,234 @@ def print_direction(edge, flip):
 
 def clear_preview():
     g = _preview[0]
-    try:
-        if g is not None and g.isValid:
-            g.deleteMe()
-    except Exception:
-        pass
     _preview[0] = None
+    if g is not None:
+        try:
+            g.deleteMe()
+        except Exception:
+            pass
 
 
 def show_preview(root, edge, flip):
-    """Flèche temporaire indiquant le sens d'impression (haut) retenu."""
+    """Flèche temporaire "sens d'impression (haut)", décalée de l'arête sélectionnée
+    (sinon elle est masquée par la surbrillance de l'arête), avec une barre à la queue."""
     clear_preview()
     u, p0, p1 = print_direction(edge, flip)
     mid = tuple((p0[i] + p1[i]) / 2.0 for i in range(3))
-    length = max(0.5 * norm(sub(p1, p0)), 1.0)
-    tip = tuple(mid[i] + u[i] * length for i in range(3))
-    h = 0.2 * length
-    back = tuple(tip[i] - u[i] * h for i in range(3))
+    length = max(0.8 * norm(sub(p1, p0)), 1.0)
     ref = (1.0, 0.0, 0.0) if abs(u[0]) < 0.9 else (0.0, 1.0, 0.0)
     v1 = unit(cross(u, ref))
     v2 = cross(u, v1)
-    segs = [(mid, tip)]
+    base = add(mid, mul(v1, 0.25 * length))
+    tail = add(base, mul(u, -0.5 * length))
+    tip = add(base, mul(u, 0.5 * length))
+    h = 0.2 * length
+    back = add(tip, mul(u, -h))
+    segs = [(tail, tip)]
     for v in (v1, neg(v1), v2, neg(v2)):
-        segs.append((tip, tuple(back[i] + v[i] * 0.5 * h for i in range(3))))
+        segs.append((tip, add(back, mul(v, 0.5 * h))))
+    segs.append((add(tail, mul(v2, -0.5 * h)), add(tail, mul(v2, 0.5 * h))))   # queue
 
     group = root.customGraphicsGroups.add()
+    _preview[0] = group
     for a, b in segs:
         c = group.addCurve(adsk.core.Line3D.create(P3(a), P3(b)))
         try:
             c.color = adsk.fusion.CustomGraphicsSolidColorEffect.create(
                 adsk.core.Color.create(255, 60, 0, 255))
-            c.weight = 3
+            c.weight = 4
         except Exception:
             pass
-    _preview[0] = group
     try:
         adsk.core.Application.get().activeViewport.refresh()
     except Exception:
         pass
 
 
-# ---------------------------------------------------------------- création des corps
-def build_geometry(design, result, radius, with_points):
+# ---------------------------------------------------------------- plan d'une branche (pur Python)
+def flare_flags(prm):
+    lo = prm['dR_lo'] > MIN_DR and prm['L_lo'] > MIN_L
+    hi = prm['dR_hi'] > MIN_DR and prm['L_hi'] > MIN_L
+    return lo, hi
+
+
+def embed_depth(d, n, R, extra):
+    """Profondeur d'enfoncement : le disque de base de rayon R, incliné de theta par
+    rapport à la face, exige R*tan(theta) ; + marge utilisateur."""
+    c = max(MAX_TILT_COS, abs(dot(d, n)))
+    return R * math.sqrt(max(0.0, 1.0 - c * c)) / c + extra
+
+
+def plan_branch(P, Q, nP, nQ, u, prm):
+    """Liste ordonnée (chaînage par contact face-à-face) des pièces d'une branche :
+         ('cyl', p0, p1, R)            cylindre
+         ('flare', 'low'|'high', O, a) évasement, base en O, extrémité fine vers +a
+       et indicateur 'short' si les évasements se chevauchent."""
+    if dot(sub(Q, P), u) < 0:
+        P, Q, nP, nQ = Q, P, nQ, nP
+    v = sub(Q, P)
+    L = norm(v)
+    d = unit(v)
+    r0 = prm['r0']
+    extra = prm['extra']
+    lo, hi = flare_flags(prm)
+    parts = []
+
+    if lo:
+        R = r0 + prm['dR_lo']
+        E = embed_depth(d, nP, R, extra)
+        parts.append(('cyl', add(P, mul(d, -E)), P, R))
+        parts.append(('flare', 'low', P, d))
+        a = prm['L_lo']
+    else:
+        a = -embed_depth(d, nP, r0, extra)
+
+    if hi:
+        R = r0 + prm['dR_hi']
+        E = embed_depth(d, nQ, R, extra)
+        b = L - prm['L_hi']
+    else:
+        b = L + embed_depth(d, nQ, r0, extra)
+
+    short = False
+    if b - a > 1e-3:
+        parts.append(('cyl', add(P, mul(d, a)), add(P, mul(d, b)), r0))
+    else:
+        short = True
+
+    if hi:
+        parts.append(('flare', 'high', Q, neg(d)))
+        parts.append(('cyl', Q, add(Q, mul(d, E)), R))
+    return {'parts': parts, 'short': short, 'P': P, 'Q': Q, 'L': L}
+
+
+# ---------------------------------------------------------------- corps Fusion
+def flare_profile(r0, dR, Lf, n=PROFILE_PTS):
+    """Points (r, s) du profil : de (r0+dR, 0) [base, tangent à la face] à (r0, Lf)."""
+    pts = []
+    for k in range(n + 1):
+        t = (math.pi / 2.0) * k / n
+        pts.append((r0 + dR * (1.0 - math.sin(t)), Lf * (1.0 - math.cos(t))))
+    return pts
+
+
+def make_flare_template(root, bm, r0, dR, Lf):
+    """Révolution (une seule fois) du profil spline ; copie temporaire du corps et
+    repère canonique (origine, axe radial, axe de révolution) ; l'esquisse et la
+    révolution sont ensuite supprimées de la timeline."""
+    sk = root.sketches.add(root.xYConstructionPlane)
+    sk.name = 'tmp_evasement'
+    coll = adsk.core.ObjectCollection.create()
+    for r, s in flare_profile(r0, dR, Lf):
+        coll.add(adsk.core.Point3D.create(r, s, 0.0))     # sketch x = rayon, y = axe
+    spl = sk.sketchCurves.sketchFittedSplines.add(coll)
+    lines = sk.sketchCurves.sketchLines
+    l1 = lines.addByTwoPoints(spl.endSketchPoint, adsk.core.Point3D.create(0.0, Lf, 0.0))
+    l2 = lines.addByTwoPoints(l1.endSketchPoint, adsk.core.Point3D.create(0.0, 0.0, 0.0))   # axe
+    lines.addByTwoPoints(l2.endSketchPoint, spl.startSketchPoint)
+
+    revs = root.features.revolveFeatures
+    ri = revs.createInput(sk.profiles.item(0), l2,
+                          adsk.fusion.FeatureOperations.NewBodyFeatureOperation)
+    ri.setAngleExtent(False, adsk.core.ValueInput.createByReal(2.0 * math.pi))
+    rev = revs.add(ri)
+    body = rev.bodies.item(0)
+    tmp = bm.copy(body)
+
+    o = sk.sketchToModelSpace(adsk.core.Point3D.create(0.0, 0.0, 0.0))
+    px = sk.sketchToModelSpace(adsk.core.Point3D.create(1.0, 0.0, 0.0))
+    py = sk.sketchToModelSpace(adsk.core.Point3D.create(0.0, 1.0, 0.0))
+    xc = unit(sub(tup(px), tup(o)))
+    zc = unit(sub(tup(py), tup(o)))
+    frame = (o, xc, cross(zc, xc), zc)
+
+    try:
+        rev.deleteMe()
+        sk.deleteMe()
+    except Exception:
+        try:
+            body.isLightBulbOn = False
+            sk.isLightBulbOn = False
+        except Exception:
+            pass
+    return {'body': tmp, 'frame': frame}
+
+
+def place_flare(bm, tpl, origin, axis):
+    """Copie du gabarit, amenée dans le repère (origin, axis)."""
+    o, xc, yc, zc = tpl['frame']
+    ref = (1.0, 0.0, 0.0) if abs(axis[0]) < 0.9 else (0.0, 1.0, 0.0)
+    x = unit(cross(axis, ref))
+    y = cross(axis, x)
+    m = adsk.core.Matrix3D.create()
+    if not m.setToAlignCoordinateSystems(o, V3(xc), V3(yc), V3(zc),
+                                         P3(origin), V3(x), V3(y), V3(axis)):
+        raise RuntimeError('Matrice de placement invalide.')
+    b = bm.copy(tpl['body'])
+    if not bm.transform(b, m):
+        raise RuntimeError('Transformation du gabarit impossible.')
+    return b
+
+
+def realize(bm, plan, tpls):
+    """Corps temporaires dans l'ordre du chaînage ; union successive."""
+    bodies = []
+    for part in plan['parts']:
+        if part[0] == 'cyl':
+            _, p0, p1, R = part
+            bodies.append(bm.createCylinderOrCone(P3(p0), R, P3(p1), R))
+        else:
+            _, kind, o, a = part
+            bodies.append(place_flare(bm, tpls[kind], o, a))
+    acc = bodies[0]
+    left = []
+    for tool in bodies[1:]:
+        if not bm.booleanOperation(acc, tool, adsk.fusion.BooleanTypes.UnionBooleanType):
+            left.append(tool)
+    return acc, left
+
+
+def build_geometry(design, result, u, prm, with_points):
     root = design.rootComponent
     tl = design.timeline
     start = tl.markerPosition
-    n_tubes = 0
+    bm = adsk.fusion.TemporaryBRepManager.get()
+    stats = {'tubes': 0, 'short': 0, 'unite_fail': 0}
+    r0 = prm['r0']
 
-    if radius > 0 and result['branches']:
-        bm = adsk.fusion.TemporaryBRepManager.get()
+    if r0 > 0 and result['branches']:
+        lo, hi = flare_flags(prm)
+        tpls = {}
+        if lo:
+            tpls['low'] = make_flare_template(root, bm, r0, prm['dR_lo'], prm['L_lo'])
+        if hi:
+            tpls['high'] = make_flare_template(root, bm, r0, prm['dR_hi'], prm['L_hi'])
+
         base = None
         if design.designType == adsk.fusion.DesignTypes.ParametricDesignType:
             base = root.features.baseFeatures.add()
             base.name = 'Branches'
             base.startEdit()
         try:
-            for P, Q in result['branches']:
-                body = bm.createCylinderOrCone(P3(P), radius, P3(Q), radius)
-                if base is not None:
-                    root.bRepBodies.add(body, base)
-                else:
-                    root.bRepBodies.add(body)
-                n_tubes += 1
+            for (P, Q, nP, nQ) in result['branches']:
+                plan = plan_branch(P, Q, nP, nQ, u, prm)
+                if plan['short']:
+                    stats['short'] += 1
+                acc, left = realize(bm, plan, tpls)
+                stats['unite_fail'] += len(left)
+                for b in [acc] + left:
+                    if base is not None:
+                        root.bRepBodies.add(b, base)
+                    else:
+                        root.bRepBodies.add(b)
+                stats['tubes'] += 1
         finally:
             if base is not None:
                 base.finishEdit()
 
     if with_points:
         seen = {}
-        for P, Q in result['branches']:
+        for P, Q, _, _ in result['branches']:
             for p in (P, Q):
                 k = (round(p[0], 6), round(p[1], 6), round(p[2], 6))
                 if k not in seen:
@@ -318,7 +499,7 @@ def build_geometry(design, result, radius, with_points):
             tl.timelineGroups.add(start, end).name = 'Branches Voronoi'
     except Exception:
         pass
-    return n_tubes
+    return stats
 
 
 # ---------------------------------------------------------------- interface
@@ -351,7 +532,14 @@ class CreatedHandler(adsk.core.CommandCreatedEventHandler):
             dd.listItems.add(MODE_RANDOM, False)
             inp.addValueInput('angN', 'Cône normal : demi-angle', 'deg', VI.createByString('60 deg'))
             inp.addValueInput('angP', 'Cône impression : demi-angle', 'deg', VI.createByString('45 deg'))
-            inp.addValueInput('radius', 'Rayon des tubes (0 = aucun)', 'mm', VI.createByString('1 mm'))
+
+            inp.addValueInput('radius', 'Rayon de la branche (0 = aucune)', 'mm', VI.createByString('1 mm'))
+            inp.addValueInput('dRlo', 'Évasement BAS : rayon supplémentaire', 'mm', VI.createByString('2 mm'))
+            inp.addValueInput('Llo', 'Évasement BAS : longueur (progressivité)', 'mm', VI.createByString('6 mm'))
+            inp.addValueInput('dRhi', 'Évasement HAUT : rayon supplémentaire', 'mm', VI.createByString('1.5 mm'))
+            inp.addValueInput('Lhi', 'Évasement HAUT : longueur', 'mm', VI.createByString('3 mm'))
+            inp.addValueInput('extra', 'Enfoncement supplémentaire dans les faces', 'mm', VI.createByString('0.5 mm'))
+
             inp.addBoolValueInput('cpoints', 'Créer les points de construction', True, '', False)
             inp.addIntegerSpinnerCommandInput('seed', 'Graine aléatoire', 0, 9999, 1, 1)
 
@@ -376,7 +564,7 @@ class ChangedHandler(adsk.core.InputChangedEventHandler):
             else:
                 clear_preview()
         except Exception:
-            pass
+            log('Voronoi branches / aperçu : ' + traceback.format_exc())
 
 
 class ValidateHandler(adsk.core.ValidateInputsEventHandler):
@@ -408,14 +596,24 @@ class ExecuteHandler(adsk.core.CommandEventHandler):
                 inputs.itemById('mode').selectedItem.name,
                 inputs.itemById('seed').value)
 
-            n_tubes = build_geometry(design, result,
-                                     inputs.itemById('radius').value,   # cm
-                                     inputs.itemById('cpoints').value)
+            prm = {'r0': inputs.itemById('radius').value,          # cm
+                   'dR_lo': inputs.itemById('dRlo').value,
+                   'L_lo': inputs.itemById('Llo').value,
+                   'dR_hi': inputs.itemById('dRhi').value,
+                   'L_hi': inputs.itemById('Lhi').value,
+                   'extra': inputs.itemById('extra').value}
+            stats = build_geometry(design, result, u, prm, inputs.itemById('cpoints').value)
 
-            msg = ('Points : %d (A), %d (B)\nBranches : %d (doublons fusionnés), tubes créés : %d\n'
+            msg = ('Points : %d (A), %d (B)\nBranches : %d (doublons fusionnés), créées : %d\n'
                    'Points sans candidat : %d (A), %d (B)'
-                   % (result['nA'], result['nB'], len(result['branches']), n_tubes,
+                   % (result['nA'], result['nB'], len(result['branches']), stats['tubes'],
                       result['orphans']['A'], result['orphans']['B']))
+            if stats['short']:
+                msg += ('\n%d branche(s) plus courte(s) que L bas + L haut : évasements '
+                        'superposés, sans partie centrale.' % stats['short'])
+            if stats['unite_fail']:
+                msg += ('\n%d pièce(s) non fusionnée(s) (union refusée) : laissée(s) en corps '
+                        'séparés, à combiner manuellement.' % stats['unite_fail'])
             if result['capped']:
                 msg += '\nDensité plafonnée à %d points par face.' % MAX_POINTS
             if not result['branches']:
