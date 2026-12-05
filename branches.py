@@ -39,8 +39,6 @@ SAMPLES_PER_POINT = 12    # échantillons par point pour estimer les cellules
 MIN_SAMPLES = 1500
 N_ITER = 30               # itérations max de Lloyd
 TOL_CM = 1e-4             # arrêt si le plus grand déplacement < TOL_CM
-MODE_NEAREST = 'Plus proche'
-MODE_RANDOM = 'Aléatoire'
 MIN_DR = 0.005            # cm : en dessous, pas d'évasement
 MIN_L = 0.01              # cm
 PROFILE_PTS = 16          # points de la spline de profil
@@ -196,8 +194,13 @@ def make_points(face, other_centroid, density, rng):
     return pts, normals, capped
 
 
-def pick(P, n, targets, u, cos_n, cos_p, mode, rng):
-    """Indice du point d'arrivée dans l'intersection des deux cônes, ou None."""
+def pick(P, n, targets, u, cos_n, cos_p, sigma, rng):
+    """Indice du point d'arrivée parmi les candidats de l'intersection des deux cônes.
+
+    Loi : gaussienne isotrope (distance 3D sur la face cible, ~ normale 2D) centrée sur
+    le candidat admissible le plus proche de P, tronquée à l'intersection des cônes :
+        w_j = exp(-|Q_j - Q_0|^2 / (2 sigma^2)),   Q_0 = candidat le plus proche.
+    sigma = 0 -> toujours le plus proche ; sigma grand -> uniforme sur les candidats."""
     cands = []
     for j, Q in enumerate(targets):
         d = sub(Q, P)
@@ -211,13 +214,25 @@ def pick(P, n, targets, u, cos_n, cos_p, mode, rng):
         cands.append((L, j))
     if not cands:
         return None
-    if mode == MODE_RANDOM:
-        return rng.choice(cands)[1]
-    return min(cands)[1]
+    j0 = min(cands)[1]
+    if sigma <= 1e-9 or len(cands) == 1:
+        return j0
+    c = targets[j0]
+    inv = 1.0 / (2.0 * sigma * sigma)
+    w = [math.exp(-dot(sub(targets[j], c), sub(targets[j], c)) * inv) for _, j in cands]
+    r = rng.random() * sum(w)
+    acc = 0.0
+    for (_, j), wi in zip(cands, w):
+        acc += wi
+        if r <= acc:
+            return j
+    return cands[-1][1]
 
 
-def compute_branches(faceA, faceB, u, density, ang_n, ang_p, mode, seed):
-    """Branches = liste de (P, Q, nP, nQ) ; P = sommet du cône (extrémité basse)."""
+def compute_branches(faceA, faceB, u, density, ang_n, ang_p, sigma_rel, seed):
+    """Branches = liste de (P, Q, nP, nQ) ; P = sommet du cône (extrémité basse).
+    sigma_rel : écart-type de la loi d'arrivée, en multiples de l'espacement moyen h
+    des points (h = sqrt(aire / nombre de points))."""
     rng = random.Random(seed)
     cA = tup(faceA.centroid)
     cB = tup(faceB.centroid)
@@ -225,13 +240,15 @@ def compute_branches(faceA, faceB, u, density, ang_n, ang_p, mode, seed):
     ptsB, nrmB, capB = make_points(faceB, cA, density, rng)
     cos_n = math.cos(ang_n)
     cos_p = math.cos(ang_p)
+    h = math.sqrt(0.5 * (faceA.area / len(ptsA) + faceB.area / len(ptsB)))
+    sigma = sigma_rel * h
 
     branches = {}
     orphans = {'A': 0, 'B': 0}
     for tag, sP, sN, tag2, tP, tN in (('A', ptsA, nrmA, 'B', ptsB, nrmB),
                                       ('B', ptsB, nrmB, 'A', ptsA, nrmA)):
         for i in range(len(sP)):
-            j = pick(sP[i], sN[i], tP, u, cos_n, cos_p, mode, rng)
+            j = pick(sP[i], sN[i], tP, u, cos_n, cos_p, sigma, rng)
             if j is None:
                 orphans[tag] += 1
                 continue
@@ -479,7 +496,14 @@ def build_geometry(design, result, u, prm, with_points):
                 stats['tubes'] += 1
         finally:
             if base is not None:
-                base.finishEdit()
+                try:
+                    base.finishEdit()          # sort de l'environnement contextuel, même en cas d'erreur
+                except Exception:
+                    log('finishEdit a échoué : ' + traceback.format_exc())
+                    try:
+                        base.deleteMe()        # fonction de base vide : on la retire
+                    except Exception:
+                        pass
 
     if with_points:
         seen = {}
@@ -526,10 +550,9 @@ class CreatedHandler(adsk.core.CommandCreatedEventHandler):
 
             inp.addBoolValueInput('flip', 'Inverser le sens (Flip)', True, '', False)
             inp.addValueInput('density', 'Densité (points / cm²)', '', VI.createByReal(1.5))
-            dd = inp.addDropDownCommandInput('mode', 'Choix du point d\'arrivée',
-                                             adsk.core.DropDownStyles.TextListDropDownStyle)
-            dd.listItems.add(MODE_NEAREST, True)
-            dd.listItems.add(MODE_RANDOM, False)
+            sl = inp.addFloatSliderCommandInput('sigma', 'Dispersion de l\'arrivée σ (× espacement)',
+                                                '', 0.0, 5.0, True)
+            sl.valueOne = 0.5          # 0 = point admissible le plus proche
             inp.addValueInput('angN', 'Cône normal : demi-angle', 'deg', VI.createByString('60 deg'))
             inp.addValueInput('angP', 'Cône impression : demi-angle', 'deg', VI.createByString('45 deg'))
 
@@ -593,7 +616,7 @@ class ExecuteHandler(adsk.core.CommandEventHandler):
                 inputs.itemById('density').value,
                 inputs.itemById('angN').value,          # radians
                 inputs.itemById('angP').value,          # radians
-                inputs.itemById('mode').selectedItem.name,
+                inputs.itemById('sigma').valueOne,
                 inputs.itemById('seed').value)
 
             prm = {'r0': inputs.itemById('radius').value,          # cm
