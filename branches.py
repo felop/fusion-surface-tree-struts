@@ -20,7 +20,7 @@ d'impression), e3 = e1 x e2)
   Deux splines dans le plan (e1, e2) : "haute" (côté +e2) et "basse" (côté -e2).
   Chacune :
     - débute sur un point de contact C_P situé sur la droite (plan des e1,e2) ∩ (plan
-      tangent à la face A décalé de DELTA vers l'intérieur de la matière), TANGENTE à
+      tangent à la face A, décalé de DELTA), TANGENTE à
       cette droite, à la distance  rho = (e/2)/|t.e2| + congé  de l'axe ;
     - passe par le col M = milieu de PQ +/- (e/2) e2, tangente à PQ ;
     - finit sur le point de contact C_Q (même construction sur la face B), tangente à la face.
@@ -28,12 +28,15 @@ d'impression), e3 = e1 x e2)
   0.5523 donne des quarts d'ellipse).
   Sections : ellipses normales à PQ, passant par les points haut / bas des deux splines
   (demi-axe e2 = (h+ - h-)/2, demi-axe e3 = RATIO x demi-axe e2), plus deux ellipses
-  d'empreinte dans les plans tangents décalés. Loft par sections seules (les rails de
-  loft échouent fréquemment avec "the selected rail does not touch all of the profiles").
+  d'empreinte dans les plans tangents aux faces (décalage DELTA = 0 par défaut : le pied
+  s'appuie exactement sur le plan tangent, rien n'est enfoncé dans la matière). Loft par
+  sections seules (les rails de loft échouent fréquemment avec "the selected rail does not
+  touch all of the profiles").
 
-Tous les corps sont créés dans un composant "Branches" (équivalent d'un dossier : l'API ne
-propose pas de dossiers de navigateur). Les sections servant de guides y sont masquées.
-Fusion optionnelle avec les corps des faces A et B (Combine, Join, outils conservés).
+Regroupement : les lofts et leurs sections guides sont supprimés après coup ; il ne reste
+qu'UNE fonction de base "Branches" contenant soit un seul corps (multi-lobes), soit un corps
+par branche. Pas de composant (un document Part Design n'en accepte qu'un). Aucune jointure
+avec les faces A/B.
 
 Unités internes de l'API : centimètres (longueurs), radians (angles).
 """
@@ -297,9 +300,10 @@ def show_preview(root, edge, flip):
     u, p0, p1 = print_direction(edge, flip)
     mid = tuple((p0[i] + p1[i]) / 2.0 for i in range(3))
     length = max(0.8 * norm(sub(p1, p0)), 1.0)
-    ref = (1.0, 0.0, 0.0) if abs(u[0]) < 0.9 else (0.0, 1.0, 0.0)
-    v1 = unit(cross(u, ref))
-    v2 = cross(u, v1)
+    d0 = unit(sub(p1, p0))                  # direction de l'arête NON inversée : le côté du
+    ref = (1.0, 0.0, 0.0) if abs(d0[0]) < 0.9 else (0.0, 1.0, 0.0)   # décalage ne change pas avec Flip
+    v1 = unit(cross(d0, ref))
+    v2 = cross(d0, v1)
     base = add(mid, mul(v1, 0.25 * length))
     tail = add(base, mul(u, -0.5 * length))
     tip = add(base, mul(u, 0.5 * length))
@@ -516,46 +520,43 @@ def finish_edit_safe(base):
             pass
 
 
-def join_with_parts(occ, faceA, faceB):
-    """Combine (Join) des branches dans le corps de la face A (et celui de B s'il diffère).
-    Outils conservés. Meilleur effort : retourne (ok, message)."""
+def _delete_quiet(obj):
     try:
-        tgt = faceA.body
-        tools = adsk.core.ObjectCollection.create()
-        bodies = occ.bRepBodies
-        for i in range(bodies.count):
-            b = bodies.item(i)
-            if b.name.startswith('Branche_'):
-                tools.add(b)
-        if tools.count == 0:
-            return False, 'aucune branche à joindre'
-        bB = faceB.body
-        if bB.entityToken != tgt.entityToken:
-            tools.add(bB)
-        comp = tgt.parentComponent
-        ci = comp.features.combineFeatures.createInput(tgt, tools)
-        ci.operation = adsk.fusion.FeatureOperations.JoinFeatureOperation
-        ci.isKeepToolBodies = True
-        comp.features.combineFeatures.add(ci)
-        return True, ''
+        obj.deleteMe()
+        return True
     except Exception:
-        return False, traceback.format_exc().strip().splitlines()[-1]
+        return False
 
 
-def build_geometry(design, result, u, prm, with_points, join, faceA, faceB):
+def merge_bodies(bm, bodies):
+    """Union successive de corps temporaires (disjoints : un seul corps multi-lobes si le
+    noyau l'accepte). Retourne (corps, liste des corps non fusionnés)."""
+    acc = bodies[0]
+    left = []
+    for t in bodies[1:]:
+        try:
+            ok = bm.booleanOperation(acc, t, adsk.fusion.BooleanTypes.UnionBooleanType)
+        except Exception:
+            ok = False
+        if not ok:
+            left.append(t)
+    return acc, left
+
+
+def build_geometry(design, result, u, prm, with_points, single_body):
+    """Sections guides (temporaires) -> un loft par branche -> copie temporaire du résultat ->
+    suppression des lofts et des guides -> UNE fonction de base "Branches" (aucune dépendance
+    de timeline, une seule entrée à supprimer pour recommencer)."""
     app = adsk.core.Application.get()
     ui = app.userInterface
     root = design.rootComponent
     tl = design.timeline
     start = tl.markerPosition
     bm = adsk.fusion.TemporaryBRepManager.get()
-    stats = {'built': 0, 'failed': 0, 'error': '', 'join': None}
+    stats = {'built': 0, 'failed': 0, 'error': '', 'single': None, 'cleaned': True, 'lumps': None}
+    parametric = design.designType == adsk.fusion.DesignTypes.ParametricDesignType
 
-    occ = root.occurrences.addNewComponent(adsk.core.Matrix3D.create())
-    comp = occ.component
-    comp.name = 'Branches'
-
-    # --- 1) plans (pur Python) puis sections (corps temporaires) dans UNE fonction de base
+    # --- 1) plans (pur Python)
     plans = []
     for (P, Q, nP, nQ) in result['branches']:
         try:
@@ -564,20 +565,20 @@ def build_geometry(design, result, u, prm, with_points, join, faceA, faceB):
             stats['failed'] += 1
             stats['error'] = stats['error'] or str(e)
 
-    parametric = design.designType == adsk.fusion.DesignTypes.ParametricDesignType
-    base = None
+    # --- 2) sections guides : corps-faces temporaires dans UNE fonction de base
+    gbase = None
     if parametric:
-        base = comp.features.baseFeatures.add()
-        base.name = 'Sections guides'
-        base.startEdit()
-    names = []                                # noms des corps-sections, par branche
+        gbase = root.features.baseFeatures.add()
+        gbase.name = 'Sections guides (temporaire)'
+        gbase.startEdit()
+    names = []
     try:
         for bi, plan in enumerate(plans):
             nm = []
             try:
                 for si, sec in enumerate(plan['sections']):
                     fb = section_body(bm, sec)
-                    b = comp.bRepBodies.add(fb, base) if base is not None else comp.bRepBodies.add(fb)
+                    b = root.bRepBodies.add(fb, gbase) if gbase is not None else root.bRepBodies.add(fb)
                     b.name = 'sec_%03d_%02d' % (bi, si)
                     nm.append(b.name)
             except Exception as e:
@@ -586,11 +587,13 @@ def build_geometry(design, result, u, prm, with_points, join, faceA, faceB):
                 nm = []
             names.append(nm)
     finally:
-        if base is not None:
-            finish_edit_safe(base)
+        if gbase is not None:
+            finish_edit_safe(gbase)
 
-    # --- 2) lofts (un par branche), avec barre de progression
+    # --- 3) lofts (un par branche) ; copie temporaire de chaque résultat
     todo = [i for i, nm in enumerate(names) if nm]
+    lofts = []
+    finals = []                                   # (indice de branche, corps temporaire)
     pd = ui.createProgressDialog()
     pd.isBackgroundTranslucent = False
     pd.show('Branches Voronoï', 'Loft %v / %m', 0, max(1, len(todo)), 1)
@@ -601,13 +604,14 @@ def build_geometry(design, result, u, prm, with_points, join, faceA, faceB):
             if pd.wasCancelled:
                 break
             try:
-                inp = comp.features.loftFeatures.createInput(
+                inp = root.features.loftFeatures.createInput(
                     adsk.fusion.FeatureOperations.NewBodyFeatureOperation)
                 for nm in names[bi]:
-                    inp.loftSections.add(comp.bRepBodies.itemByName(nm).faces.item(0))
+                    inp.loftSections.add(root.bRepBodies.itemByName(nm).faces.item(0))
                 inp.isSolid = True
-                lf = comp.features.loftFeatures.add(inp)
-                lf.bodies.item(0).name = 'Branche_%03d' % bi
+                lf = root.features.loftFeatures.add(inp)
+                lofts.append(lf)
+                finals.append((bi, bm.copy(lf.bodies.item(0))))
                 stats['built'] += 1
             except Exception as e:
                 stats['failed'] += 1
@@ -615,30 +619,66 @@ def build_geometry(design, result, u, prm, with_points, join, faceA, faceB):
     finally:
         pd.hide()
 
-    # --- 3) masquer les sections guides
-    for nm_list in names:
-        for nm in nm_list:
+    # --- 4) nettoyage : lofts d'abord (ils dépendent des guides), puis les guides
+    clean_ok = True
+    for lf in reversed(lofts):
+        if not _delete_quiet(lf):
             try:
-                comp.bRepBodies.itemByName(nm).isLightBulbOn = False
+                for i in range(lf.bodies.count):
+                    clean_ok &= _delete_quiet(lf.bodies.item(i))
             except Exception:
-                pass
+                clean_ok = False
+    if gbase is not None:
+        clean_ok &= _delete_quiet(gbase)
+    else:
+        for nm_list in names:
+            for nm in nm_list:
+                try:
+                    clean_ok &= _delete_quiet(root.bRepBodies.itemByName(nm))
+                except Exception:
+                    clean_ok = False
+    stats['cleaned'] = clean_ok
 
-    # --- 4) points de construction (optionnel), dans le composant
+    # --- 5) fonction de base finale "Branches"
+    if finals:
+        base = None
+        if parametric:
+            base = root.features.baseFeatures.add()
+            base.name = 'Branches'
+            base.startEdit()
+        try:
+            bodies = [t for _, t in finals]
+            if single_body:
+                acc, left = merge_bodies(bm, bodies)
+                idx = dict((id(t), bi) for bi, t in finals)       # nom des corps non fusionnés
+                added = [(acc, 'Branches')] + [(t, 'Branche_%03d' % idx[id(t)]) for t in left]
+                stats['single'] = (len(bodies) - len(left), len(left))
+            else:
+                added = [(t, 'Branche_%03d' % bi) for bi, t in finals]
+            for t, name in added:
+                b = root.bRepBodies.add(t, base) if base is not None else root.bRepBodies.add(t)
+                b.name = name
+                if name == 'Branches':
+                    try:
+                        stats['lumps'] = b.lumps.count
+                    except Exception:
+                        pass
+        finally:
+            if base is not None:
+                finish_edit_safe(base)
+
+    # --- 6) points de construction (optionnel)
     if with_points:
         seen = {}
         for P, Q, _, _ in result['branches']:
             for p in (P, Q):
                 k = (round(p[0], 6), round(p[1], 6), round(p[2], 6))
                 if k not in seen:
-                    inp = comp.constructionPoints.createInput()
+                    inp = root.constructionPoints.createInput()
                     inp.setByPoint(P3(p))
-                    cp = comp.constructionPoints.add(inp)
+                    cp = root.constructionPoints.add(inp)
                     cp.name = 'Pt_%03d' % len(seen)
                     seen[k] = cp
-
-    # --- 5) fusion avec les corps des faces A / B
-    if join and stats['built'] > 0:
-        stats['join'] = join_with_parts(occ, faceA, faceB)
 
     try:
         end = tl.markerPosition - 1
@@ -685,15 +725,17 @@ class CreatedHandler(adsk.core.CommandCreatedEventHandler):
             inp.addValueInput('fhi', 'Congé HAUT (au-delà du fût, sur la face)', 'mm', VI.createByString('2 mm'))
             tl_ = inp.addFloatSliderCommandInput('tau', 'Tension des splines', '', 0.2, 0.9, True)
             tl_.valueOne = 0.55       # 0.5523 = quarts d'ellipse
-            inp.addValueInput('delta', 'Enfoncement du plan de contact', 'mm', VI.createByString('0.2 mm'))
+            inp.addValueInput('delta', 'Décalage du plan de contact (0 = tangent exact à la face)', 'mm',
+                              VI.createByString('0 mm'))
             inp.addIntegerSpinnerCommandInput('nsec', 'Sections intermédiaires', 3, 21, 1, 9)
 
-            inp.addBoolValueInput('join', 'Joindre aux corps des faces A/B', True, '', True)
+            inp.addBoolValueInput('single', 'Regrouper en un seul corps (sinon un corps par branche)', True, '', True)
             inp.addBoolValueInput('cpoints', 'Créer les points de construction', True, '', False)
             inp.addIntegerSpinnerCommandInput('seed', 'Graine aléatoire', 0, 9999, 1, 1)
 
             h = ChangedHandler(); cmd.inputChanged.add(h); handlers.append(h)
             h = ValidateHandler(); cmd.validateInputs.add(h); handlers.append(h)
+            h = PreviewHandler(); cmd.executePreview.add(h); handlers.append(h)
             h = ExecuteHandler(); cmd.execute.add(h); handlers.append(h)
             h = DestroyHandler(); cmd.destroy.add(h); handlers.append(h)
         except Exception:
@@ -714,6 +756,20 @@ class ChangedHandler(adsk.core.InputChangedEventHandler):
                 clear_preview()
         except Exception:
             log('Voronoi branches / aperçu : ' + traceback.format_exc())
+
+
+class PreviewHandler(adsk.core.CommandEventHandler):
+    """Redessine la flèche à chaque rafraîchissement de l'aperçu (Fusion peut effacer les
+    graphiques personnalisés créés hors de cet événement)."""
+    def notify(self, args):
+        try:
+            inputs = args.command.commandInputs
+            e = inputs.itemById('edge')
+            if e.selectionCount == 1:
+                edge = adsk.fusion.BRepEdge.cast(e.selection(0).entity)
+                show_preview(get_design().rootComponent, edge, inputs.itemById('flip').value)
+        except Exception:
+            log('Voronoi branches / aperçu (preview) : ' + traceback.format_exc())
 
 
 class ValidateHandler(adsk.core.ValidateInputsEventHandler):
@@ -754,17 +810,22 @@ class ExecuteHandler(adsk.core.CommandEventHandler):
                    'delta': inputs.itemById('delta').value,
                    'nsec': inputs.itemById('nsec').value}
             stats = build_geometry(design, result, u, prm, inputs.itemById('cpoints').value,
-                                   inputs.itemById('join').value, faceA, faceB)
+                                   inputs.itemById('single').value)
 
             msg = ('Points : %d (A), %d (B)\nBranches : %d (doublons fusionnés), loftées : %d, échecs : %d\n'
-                   'Points sans candidat : %d (A), %d (B)\nCorps dans le composant « Branches ».'
+                   'Points sans candidat : %d (A), %d (B)'
                    % (result['nA'], result['nB'], len(result['branches']), stats['built'],
                       stats['failed'], result['orphans']['A'], result['orphans']['B']))
             if stats['error']:
                 msg += '\nPremière erreur : ' + stats['error']
-            if stats['join'] is not None:
-                ok, why = stats['join']
-                msg += '\nJointure avec les faces : ' + ('OK' if ok else 'échec (%s) : joindre manuellement' % why)
+            if stats['single'] is not None:
+                msg += '\nCorps unique « Branches » : %d branches fusionnées' % stats['single'][0]
+                if stats['lumps'] is not None:
+                    msg += ' (%d lobes)' % stats['lumps']
+                if stats['single'][1]:
+                    msg += ', %d laissées en corps séparés (fusion refusée)' % stats['single'][1]
+            if not stats['cleaned']:
+                msg += '\nGuides ou lofts non supprimés (suppression refusée) : à supprimer à la main.'
             if result['capped']:
                 msg += '\nDensité plafonnée à %d points par face.' % MAX_POINTS
             if not result['branches']:
