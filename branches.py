@@ -46,13 +46,16 @@ import traceback
 import random
 import math
 import bisect
+import time
 
 CMD_ID = 'voronoiBranchesCmd'
 MAX_POINTS = 500          # plafond de points par face (Lloyd en Python pur)
 SAMPLES_PER_POINT = 12    # échantillons par point pour estimer les cellules
 MIN_SAMPLES = 1500
-N_ITER = 30               # itérations max de Lloyd
-TOL_CM = 1e-4             # arrêt si le plus grand déplacement < TOL_CM
+N_ITER = 20               # itérations max de Lloyd
+TOL_CM = 2e-3             # arrêt si le plus grand déplacement < TOL_CM (20 µm)
+CHUNK = 8                 # branches traitées par paquet (guides + lofts, puis suppression groupée)
+CLEAR_MARGIN = 0.03       # cm : marge entre le bord de l'empreinte et le bord de la face
 MIN_COS = 0.2             # borne de |e1.n| (inclinaison max ~78 deg)
 CURVE_PTS = 300           # échantillons par Bézier pour les profils
 
@@ -147,37 +150,118 @@ def project(face, p):
     return (q.x, q.y, q.z) if ok else None
 
 
-def lloyd(face, samples, k, n_iter, tol, rng):
-    """Lloyd discret (Monte-Carlo) sur une face. Retourne k points."""
+def _cell(p, cell):
+    return (int(math.floor(p[0] / cell)), int(math.floor(p[1] / cell)), int(math.floor(p[2] / cell)))
+
+
+class Grid(object):
+    """Hachage 3D de points : recherche du plus proche voisin par couronnes de cellules."""
+
+    def __init__(self, pts, cell):
+        self.cell = cell
+        self.pts = pts
+        self.g = {}
+        for i, p in enumerate(pts):
+            self.g.setdefault(_cell(p, cell), []).append(i)
+
+    def nearest(self, s, max_r=3):
+        """(indice, distance²) du point le plus proche ; exact si distance <= max_r * cell,
+        sinon (-1, inf) ou une valeur approchée."""
+        cx, cy, cz = _cell(s, self.cell)
+        best, bd = -1, float('inf')
+        for r in range(1, max_r + 1):
+            for dx in range(-r, r + 1):
+                for dy in range(-r, r + 1):
+                    for dz in range(-r, r + 1):
+                        if r > 1 and max(abs(dx), abs(dy), abs(dz)) != r:
+                            continue                       # couronne seulement
+                        for i in self.g.get((cx + dx, cy + dy, cz + dz), ()):
+                            p = self.pts[i]
+                            d = (p[0] - s[0]) ** 2 + (p[1] - s[1]) ** 2 + (p[2] - s[2]) ** 2
+                            if d < bd:
+                                bd = d
+                                best = i
+            if best >= 0 and bd <= (r * self.cell) ** 2:
+                return best, bd
+        return best, bd
+
+
+def _items(coll):
+    try:
+        return [coll.item(i) for i in range(coll.count)]
+    except Exception:
+        return list(coll)
+
+
+def face_boundary_points(face, spacing):
+    """Points du bord de la face (toutes les boucles, trous compris), espacés de <= spacing."""
+    pts = []
+    for edge in _items(face.edges):
+        try:
+            ev = edge.evaluator
+            ok, p0, p1 = ev.getParameterExtents()
+            try:
+                length = edge.length
+            except Exception:
+                length = norm(sub(tup(edge.startVertex.geometry), tup(edge.endVertex.geometry)))
+            n = max(8, int(math.ceil(2.0 * length / spacing)) + 1)
+            for i in range(n + 1):
+                ok, p = ev.getPointAtParameter(p0 + (p1 - p0) * i / float(n))
+                if ok:
+                    pts.append((p.x, p.y, p.z))
+        except Exception:
+            a = tup(edge.startVertex.geometry)
+            b = tup(edge.endVertex.geometry)
+            n = max(8, int(math.ceil(norm(sub(b, a)) / spacing)) + 1)
+            for i in range(n + 1):
+                pts.append(add(a, mul(sub(b, a), i / float(n))))
+    return pts
+
+
+def make_clearance(face, reach):
+    """Fonction p -> distance (3D) au bord de la face, plafonnée à 2 x reach."""
+    cell = max(reach, 1e-3)
+    pts = face_boundary_points(face, cell / 5.0)
+    if not pts:
+        return lambda p: float('inf')
+    grid = Grid(pts, cell)
+    cap = 2.0 * cell
+
+    def clearance(p):
+        i, bd = grid.nearest(p, 2)
+        return cap if i < 0 else min(math.sqrt(bd), cap)
+    return clearance
+
+
+def lloyd(face, samples, k, n_iter, tol, rng, h):
+    """Lloyd discret (Monte-Carlo) sur une face ; affectation par grille. Retourne k points.
+    h : espacement moyen attendu entre germes."""
     k = min(k, len(samples))
     seeds = rng.sample(samples, k)
+    cell = 1.5 * h
     for _ in range(n_iter):
+        grid = Grid(seeds, cell)
         cells = [[] for _ in range(k)]
         for s in samples:
-            x, y, z = s
-            best = 0
-            bd = float('inf')
-            for i in range(k):
-                sx, sy, sz = seeds[i]
-                d = (x - sx) ** 2 + (y - sy) ** 2 + (z - sz) ** 2
-                if d < bd:
-                    bd = d
-                    best = i
-            cells[best].append(s)
+            i, bd = grid.nearest(s, 3)
+            if i < 0 or bd > (3.0 * cell) ** 2:            # germe trop éloigné : balayage complet
+                i = min(range(k), key=lambda j: (seeds[j][0] - s[0]) ** 2 + (seeds[j][1] - s[1]) ** 2
+                        + (seeds[j][2] - s[2]) ** 2)
+            cells[i].append(s)
 
         new = []
         move = 0.0
-        for i, cell in enumerate(cells):
-            if not cell:
+        for i, cell_pts in enumerate(cells):
+            if not cell_pts:
                 new.append(seeds[i])
                 continue
-            n = float(len(cell))
-            c = (sum(p[0] for p in cell) / n,
-                 sum(p[1] for p in cell) / n,
-                 sum(p[2] for p in cell) / n)
+            n = float(len(cell_pts))
+            c = (sum(p[0] for p in cell_pts) / n,
+                 sum(p[1] for p in cell_pts) / n,
+                 sum(p[2] for p in cell_pts) / n)
             q = project(face, c)
             if q is None:  # centroïde hors face (face concave) -> échantillon le plus proche
-                q = min(cell, key=lambda p: (p[0] - c[0]) ** 2 + (p[1] - c[1]) ** 2 + (p[2] - c[2]) ** 2)
+                q = min(cell_pts, key=lambda p: (p[0] - c[0]) ** 2 + (p[1] - c[1]) ** 2 + (p[2] - c[2]) ** 2)
             move = max(move, norm(sub(q, seeds[i])))
             new.append(q)
         seeds = new
@@ -186,15 +270,27 @@ def lloyd(face, samples, k, n_iter, tol, rng):
     return seeds
 
 
-def make_points(face, other_centroid, density, rng):
-    """Points de Lloyd sur la face + normales orientées vers l'autre face."""
-    n = int(round(density * face.area))   # face.area en cm²
+def make_points(face, other_centroid, density, rng, reach):
+    """Points de Lloyd sur la face, dans la zone située à >= reach du bord (portée de
+    l'empreinte du pied : les tubes ne dépassent pas de la face), normales orientées vers
+    l'autre face et distances au bord. n = densité x aire utilisable."""
+    clearance = make_clearance(face, reach) if reach > 0 else (lambda p: float('inf'))
+    n_full = density * face.area                               # face.area en cm²
+    n_samples = max(MIN_SAMPLES, int(SAMPLES_PER_POINT * min(n_full, MAX_POINTS) / 0.6))
+    samples = sample_face(face, n_samples, rng)
+    kept = [s for s in samples if clearance(s) >= reach]
+    if len(kept) < 30:
+        raise ValueError('face trop petite pour l\'empreinte des pieds (aucune zone à plus de %.1f mm '
+                         'du bord) : réduire les congés ou l\'épaisseur' % (reach * 10.0))
+    frac = len(kept) / float(len(samples))
+    n = int(round(n_full * frac))
     capped = n > MAX_POINTS
-    n = max(2, min(n, MAX_POINTS))
-    samples = sample_face(face, max(MIN_SAMPLES, SAMPLES_PER_POINT * n), rng)
-    pts = lloyd(face, samples, n, N_ITER, TOL_CM, rng)
+    n = max(2, min(n, MAX_POINTS, len(kept) // 3))
+    h = math.sqrt(face.area * frac / n)
+    pts = lloyd(face, kept, n, N_ITER, TOL_CM, rng, h)
     ev = face.evaluator
     normals = []
+    clr = []
     for p in pts:
         ok, nv = ev.getNormalAtPoint(P3(p))
         if not ok:
@@ -203,7 +299,8 @@ def make_points(face, other_centroid, density, rng):
         if dot(nn, sub(other_centroid, p)) < 0:
             nn = neg(nn)
         normals.append(nn)
-    return pts, normals, capped
+        clr.append(clearance(p))
+    return pts, normals, clr, capped
 
 
 def pick(P, n, targets, u, cos_n, cos_p, sigma, rng):
@@ -241,15 +338,15 @@ def pick(P, n, targets, u, cos_n, cos_p, sigma, rng):
     return cands[-1][1]
 
 
-def compute_branches(faceA, faceB, u, density, ang_n, ang_p, sigma_rel, seed):
-    """Branches = liste de (P, Q, nP, nQ) ; P = sommet du cône (extrémité basse).
-    sigma_rel : écart-type de la loi d'arrivée, en multiples de l'espacement moyen h
-    des points (h = sqrt(aire / nombre de points))."""
+def compute_branches(faceA, faceB, u, density, ang_n, ang_p, sigma_rel, seed, reach):
+    """Branches = liste de (P, Q, nP, nQ, cP, cQ) ; P = sommet du cône (extrémité basse),
+    cP / cQ = distance de P / Q au bord de leur face. sigma_rel : écart-type de la loi
+    d'arrivée, en multiples de l'espacement moyen h des points."""
     rng = random.Random(seed)
     cA = tup(faceA.centroid)
     cB = tup(faceB.centroid)
-    ptsA, nrmA, capA = make_points(faceA, cB, density, rng)
-    ptsB, nrmB, capB = make_points(faceB, cA, density, rng)
+    ptsA, nrmA, clrA, capA = make_points(faceA, cB, density, rng, reach)
+    ptsB, nrmB, clrB, capB = make_points(faceB, cA, density, rng, reach)
     cos_n = math.cos(ang_n)
     cos_p = math.cos(ang_p)
     h = math.sqrt(0.5 * (faceA.area / len(ptsA) + faceB.area / len(ptsB)))
@@ -257,8 +354,8 @@ def compute_branches(faceA, faceB, u, density, ang_n, ang_p, sigma_rel, seed):
 
     branches = {}
     orphans = {'A': 0, 'B': 0}
-    for tag, sP, sN, tag2, tP, tN in (('A', ptsA, nrmA, 'B', ptsB, nrmB),
-                                      ('B', ptsB, nrmB, 'A', ptsA, nrmA)):
+    for tag, sP, sN, sC, tag2, tP, tN, tC in (('A', ptsA, nrmA, clrA, 'B', ptsB, nrmB, clrB),
+                                              ('B', ptsB, nrmB, clrB, 'A', ptsA, nrmA, clrA)):
         for i in range(len(sP)):
             j = pick(sP[i], sN[i], tP, u, cos_n, cos_p, sigma, rng)
             if j is None:
@@ -266,7 +363,7 @@ def compute_branches(faceA, faceB, u, density, ang_n, ang_p, sigma_rel, seed):
                 continue
             key = frozenset(((tag, i), (tag2, j)))
             if key not in branches:
-                branches[key] = (sP[i], tP[j], sN[i], tN[j])
+                branches[key] = (sP[i], tP[j], sN[i], tN[j], sC[i], tC[j])
     return {'nA': len(ptsA), 'nB': len(ptsB), 'branches': list(branches.values()),
             'orphans': orphans, 'capped': capA or capB}
 
@@ -331,6 +428,10 @@ def show_preview(root, edge, flip):
 
 
 # ---------------------------------------------------------------- sections d'une branche (pur Python)
+class BranchSkipped(ValueError):
+    """Branche écartée pour une raison géométrique (pas une erreur)."""
+
+
 def _frame(P, Q, nP, u):
     """e1 = axe P->Q, e2 = "haut" (composante de u ⟂ e1), e3 = e1 x e2."""
     e1 = unit(sub(Q, P))
@@ -344,7 +445,7 @@ def _frame(P, Q, nP, u):
     return e1, e2, cross(e1, e2)
 
 
-def _foot(R, n, e1, e2, e3, L, th, f, delta):
+def _foot(R, n, e1, e2, e3, L, th, f, delta, q=1.0, clear=None):
     """Empreinte d'une extrémité : plan tangent décalé de delta dans la matière.
     n = normale de la face orientée vers le vide. Retourne un dict :
       X    : intersection de l'axe avec le plan d'empreinte
@@ -363,7 +464,13 @@ def _foot(R, n, e1, e2, e3, L, th, f, delta):
     rho = (th / 2.0) / te2_abs + f
     if abs(te1) > 1e-9:
         rho = min(rho, 0.3 * L / abs(te1))
-    rho = max(rho, (th / 2.0) / te2_abs + 0.02)
+    rho_min = (th / 2.0) / te2_abs + 0.02
+    if clear is not None:                    # l'empreinte (demi-axes rho et q*rho*|te2|) reste dans la face
+        k = max(1.0, q * abs(te2))
+        rho = min(rho, (clear - CLEAR_MARGIN) / k)
+        if rho < rho_min:
+            raise BranchSkipped('empreinte hors de la face (trop près du bord)')
+    rho = max(rho, rho_min)
     return {'X': add(R, mul(e1, s)), 's': s, 't': t, 'te1': te1, 'te2': te2, 'rho': rho, 'n': n}
 
 
@@ -436,11 +543,11 @@ def _ellipse_dict(center, normal, major, rmaj, rmin):
     return {'c': center, 'n': normal, 'major': unit(major), 'rmaj': rmaj, 'rmin': rmin}
 
 
-def branch_sections(P, Q, nP, nQ, u, prm):
+def branch_sections(P, Q, nP, nQ, u, prm, cP=None, cQ=None):
     """Sections (ellipses) ordonnées de l'empreinte en P à l'empreinte en Q, + indicateurs.
     prm : th (épaisseur au col), q (largeur/hauteur), f_lo, f_hi (congés), tau, delta, nsec."""
     if dot(sub(Q, P), u) < 0:
-        P, Q, nP, nQ = Q, P, nQ, nP
+        P, Q, nP, nQ, cP, cQ = Q, P, nQ, nP, cQ, cP
     L = norm(sub(Q, P))
     e1, e2, e3 = _frame(P, Q, nP, u)
     if dot(e1, nP) < 0:
@@ -448,8 +555,8 @@ def branch_sections(P, Q, nP, nQ, u, prm):
     if dot(e1, nQ) > 0:
         nQ = neg(nQ)
     th, q, tau, delta = prm['th'], prm['q'], prm['tau'], prm['delta']
-    FP = _foot(P, nP, e1, e2, e3, L, th, prm['f_lo'], delta)
-    FQ = _foot(Q, nQ, e1, e2, e3, L, th, prm['f_hi'], delta)
+    FP = _foot(P, nP, e1, e2, e3, L, th, prm['f_lo'], delta, q, cP)
+    FQ = _foot(Q, nQ, e1, e2, e3, L, th, prm['f_hi'], delta, q, cQ)
 
     up = side_outline(+1, FP, FQ, L, th, tau)
     dn = side_outline(-1, FP, FQ, L, th, tau)
@@ -459,7 +566,7 @@ def branch_sections(P, Q, nP, nQ, u, prm):
     a_lo = max(up[iu0][0], dn[id0][0], FP['s'] + FP['rho'] * abs(FP['te1']) + margin)
     a_hi = min(up[iu1][0], dn[id1][0], L + FQ['s'] - FQ['rho'] * abs(FQ['te1']) - margin)
     if a_hi - a_lo < 0.1 * L:
-        raise ValueError('branche trop courte pour ces congés (réduire congés ou épaisseur)')
+        raise BranchSkipped('branche trop courte pour ces congés (réduire congés ou épaisseur)')
 
     K = max(3, int(prm['nsec']))
     stations = [a_lo + (a_hi - a_lo) * (1.0 - math.cos(math.pi * k / (K - 1))) / 2.0 for k in range(K)]
@@ -543,103 +650,133 @@ def merge_bodies(bm, bodies):
     return acc, left
 
 
+def bulk_delete(design, entities):
+    """Suppression groupée (un seul recalcul) ; repli : suppression une par une."""
+    coll = adsk.core.ObjectCollection.create()
+    for e in entities:
+        coll.add(e)
+    try:
+        if design.deleteEntities(coll):
+            return True
+    except Exception:
+        pass
+    ok = True
+    for e in reversed(entities):
+        ok &= _delete_quiet(e)
+    return ok
+
+
 def build_geometry(design, result, u, prm, with_points, single_body):
-    """Sections guides (temporaires) -> un loft par branche -> copie temporaire du résultat ->
-    suppression des lofts et des guides -> UNE fonction de base "Branches" (aucune dépendance
-    de timeline, une seule entrée à supprimer pour recommencer)."""
+    """Par paquets de CHUNK branches : sections guides (corps-faces temporaires, une fonction
+    de base) -> un loft par branche -> copie temporaire du résultat -> suppression GROUPÉE des
+    lofts et des guides. Le document ne contient ainsi qu'une poignée de corps à la fois.
+    Au final : UNE fonction de base "Branches" (aucune dépendance de timeline)."""
     app = adsk.core.Application.get()
     ui = app.userInterface
     root = design.rootComponent
     tl = design.timeline
     start = tl.markerPosition
     bm = adsk.fusion.TemporaryBRepManager.get()
-    stats = {'built': 0, 'failed': 0, 'error': '', 'single': None, 'cleaned': True, 'lumps': None}
+    stats = {'built': 0, 'failed': 0, 'skipped': 0, 'error': '', 'single': None, 'cleaned': True,
+             'lumps': None, 'times': {'plans': 0.0, 'guides': 0.0, 'lofts': 0.0, 'clean': 0.0, 'final': 0.0}}
+    T = stats['times']
     parametric = design.designType == adsk.fusion.DesignTypes.ParametricDesignType
 
     # --- 1) plans (pur Python)
+    t0 = time.perf_counter()
     plans = []
-    for (P, Q, nP, nQ) in result['branches']:
+    for (P, Q, nP, nQ, cP, cQ) in result['branches']:
         try:
-            plans.append(branch_sections(P, Q, nP, nQ, u, prm))
+            plans.append(branch_sections(P, Q, nP, nQ, u, prm, cP, cQ))
+        except BranchSkipped:
+            stats['skipped'] += 1
         except Exception as e:
             stats['failed'] += 1
             stats['error'] = stats['error'] or str(e)
+    T['plans'] = time.perf_counter() - t0
 
-    # --- 2) sections guides : corps-faces temporaires dans UNE fonction de base
-    gbase = None
-    if parametric:
-        gbase = root.features.baseFeatures.add()
-        gbase.name = 'Sections guides (temporaire)'
-        gbase.startEdit()
-    names = []
-    try:
-        for bi, plan in enumerate(plans):
-            nm = []
-            try:
-                for si, sec in enumerate(plan['sections']):
-                    fb = section_body(bm, sec)
-                    b = root.bRepBodies.add(fb, gbase) if gbase is not None else root.bRepBodies.add(fb)
-                    b.name = 'sec_%03d_%02d' % (bi, si)
-                    nm.append(b.name)
-            except Exception as e:
-                stats['failed'] += 1
-                stats['error'] = stats['error'] or str(e)
-                nm = []
-            names.append(nm)
-    finally:
-        if gbase is not None:
-            finish_edit_safe(gbase)
-
-    # --- 3) lofts (un par branche) ; copie temporaire de chaque résultat
-    todo = [i for i, nm in enumerate(names) if nm]
-    lofts = []
+    # --- 2) paquets : guides -> lofts -> copies -> suppression groupée
     finals = []                                   # (indice de branche, corps temporaire)
+    n_total = len(plans)
     pd = ui.createProgressDialog()
     pd.isBackgroundTranslucent = False
-    pd.show('Branches Voronoï', 'Loft %v / %m', 0, max(1, len(todo)), 1)
+    pd.show('Branches Voronoï', 'Branche %v / %m', 0, max(1, n_total), 1)
+    done = 0
+    cancelled = False
     try:
-        for k, bi in enumerate(todo):
-            pd.progress = k
-            adsk.doEvents()
-            if pd.wasCancelled:
+        for c0 in range(0, n_total, CHUNK):
+            if cancelled:
                 break
+            chunk = list(range(c0, min(c0 + CHUNK, n_total)))
+
+            t0 = time.perf_counter()
+            gbase = None
+            guide_bodies = []
+            if parametric:
+                gbase = root.features.baseFeatures.add()
+                gbase.name = 'Sections guides (temporaire)'
+                gbase.startEdit()
+            names = {}
             try:
-                inp = root.features.loftFeatures.createInput(
-                    adsk.fusion.FeatureOperations.NewBodyFeatureOperation)
-                for nm in names[bi]:
-                    inp.loftSections.add(root.bRepBodies.itemByName(nm).faces.item(0))
-                inp.isSolid = True
-                lf = root.features.loftFeatures.add(inp)
-                lofts.append(lf)
-                finals.append((bi, bm.copy(lf.bodies.item(0))))
-                stats['built'] += 1
-            except Exception as e:
-                stats['failed'] += 1
-                stats['error'] = stats['error'] or ('loft : ' + str(e))
+                for bi in chunk:
+                    nm = []
+                    try:
+                        for si, sec in enumerate(plans[bi]['sections']):
+                            fb = section_body(bm, sec)
+                            b = root.bRepBodies.add(fb, gbase) if gbase is not None else root.bRepBodies.add(fb)
+                            b.name = 'sec_%03d_%02d' % (bi, si)
+                            nm.append(b.name)
+                            guide_bodies.append(b)
+                    except Exception as e:
+                        stats['failed'] += 1
+                        stats['error'] = stats['error'] or str(e)
+                        nm = []
+                    names[bi] = nm
+            finally:
+                if gbase is not None:
+                    finish_edit_safe(gbase)
+            T['guides'] += time.perf_counter() - t0
+
+            t0 = time.perf_counter()
+            lofts = []
+            loft_bodies = []
+            for bi in chunk:
+                if not names.get(bi):
+                    done += 1
+                    continue
+                pd.progress = done
+                adsk.doEvents()
+                if pd.wasCancelled:
+                    cancelled = True
+                    break
+                try:
+                    inp = root.features.loftFeatures.createInput(
+                        adsk.fusion.FeatureOperations.NewBodyFeatureOperation)
+                    for nm in names[bi]:
+                        inp.loftSections.add(root.bRepBodies.itemByName(nm).faces.item(0))
+                    inp.isSolid = True
+                    lf = root.features.loftFeatures.add(inp)
+                    lofts.append(lf)
+                    body = lf.bodies.item(0)
+                    loft_bodies.append(body)
+                    finals.append((bi, bm.copy(body)))
+                    stats['built'] += 1
+                except Exception as e:
+                    stats['failed'] += 1
+                    stats['error'] = stats['error'] or ('loft : ' + str(e))
+                done += 1
+            T['lofts'] += time.perf_counter() - t0
+
+            t0 = time.perf_counter()
+            ents = (lofts + [gbase]) if gbase is not None else (loft_bodies + guide_bodies)
+            if ents and not bulk_delete(design, ents):
+                stats['cleaned'] = False
+            T['clean'] += time.perf_counter() - t0
     finally:
         pd.hide()
 
-    # --- 4) nettoyage : lofts d'abord (ils dépendent des guides), puis les guides
-    clean_ok = True
-    for lf in reversed(lofts):
-        if not _delete_quiet(lf):
-            try:
-                for i in range(lf.bodies.count):
-                    clean_ok &= _delete_quiet(lf.bodies.item(i))
-            except Exception:
-                clean_ok = False
-    if gbase is not None:
-        clean_ok &= _delete_quiet(gbase)
-    else:
-        for nm_list in names:
-            for nm in nm_list:
-                try:
-                    clean_ok &= _delete_quiet(root.bRepBodies.itemByName(nm))
-                except Exception:
-                    clean_ok = False
-    stats['cleaned'] = clean_ok
-
-    # --- 5) fonction de base finale "Branches"
+    # --- 3) fonction de base finale "Branches"
+    t0 = time.perf_counter()
     if finals:
         base = None
         if parametric:
@@ -667,11 +804,11 @@ def build_geometry(design, result, u, prm, with_points, single_body):
             if base is not None:
                 finish_edit_safe(base)
 
-    # --- 6) points de construction (optionnel)
+    # --- 4) points de construction (optionnel)
     if with_points:
         seen = {}
-        for P, Q, _, _ in result['branches']:
-            for p in (P, Q):
+        for br in result['branches']:
+            for p in (br[0], br[1]):
                 k = (round(p[0], 6), round(p[1], 6), round(p[2], 6))
                 if k not in seen:
                     inp = root.constructionPoints.createInput()
@@ -679,6 +816,7 @@ def build_geometry(design, result, u, prm, with_points, single_body):
                     cp = root.constructionPoints.add(inp)
                     cp.name = 'Pt_%03d' % len(seen)
                     seen[k] = cp
+    T['final'] = time.perf_counter() - t0
 
     try:
         end = tl.markerPosition - 1
@@ -794,14 +932,6 @@ class ExecuteHandler(adsk.core.CommandEventHandler):
             edge = adsk.fusion.BRepEdge.cast(inputs.itemById('edge').selection(0).entity)
             u, _, _ = print_direction(edge, inputs.itemById('flip').value)
 
-            result = compute_branches(
-                faceA, faceB, u,
-                inputs.itemById('density').value,
-                inputs.itemById('angN').value,          # radians
-                inputs.itemById('angP').value,          # radians
-                inputs.itemById('sigma').valueOne,
-                inputs.itemById('seed').value)
-
             prm = {'th': inputs.itemById('th').value,              # cm
                    'q': inputs.itemById('q').value,
                    'f_lo': inputs.itemById('flo').value,
@@ -809,6 +939,22 @@ class ExecuteHandler(adsk.core.CommandEventHandler):
                    'tau': inputs.itemById('tau').valueOne,
                    'delta': inputs.itemById('delta').value,
                    'nsec': inputs.itemById('nsec').value}
+            ang_n = inputs.itemById('angN').value                  # radians
+            # portée maximale de l'empreinte d'un pied (inclinaison jusqu'à ang_n) : les points
+            # de départ sont placés à au moins cette distance du bord de la face
+            cos_t = max(math.cos(min(ang_n, math.radians(75.0))), 0.26)
+            reach = (prm['th'] / 2.0) / cos_t + max(prm['f_lo'], prm['f_hi']) + CLEAR_MARGIN
+
+            t_calc = time.perf_counter()
+            result = compute_branches(
+                faceA, faceB, u,
+                inputs.itemById('density').value,
+                ang_n,
+                inputs.itemById('angP').value,          # radians
+                inputs.itemById('sigma').valueOne,
+                inputs.itemById('seed').value,
+                reach)
+            t_calc = time.perf_counter() - t_calc
             stats = build_geometry(design, result, u, prm, inputs.itemById('cpoints').value,
                                    inputs.itemById('single').value)
 
@@ -816,8 +962,16 @@ class ExecuteHandler(adsk.core.CommandEventHandler):
                    'Points sans candidat : %d (A), %d (B)'
                    % (result['nA'], result['nB'], len(result['branches']), stats['built'],
                       stats['failed'], result['orphans']['A'], result['orphans']['B']))
+            if stats['skipped']:
+                msg += ('\n%d branche(s) écartée(s) : empreinte hors de la face ou branche trop courte '
+                        'pour les congés.' % stats['skipped'])
             if stats['error']:
                 msg += '\nPremière erreur : ' + stats['error']
+            tt = stats['times']
+            timing = ('Temps (s) : points %.0f | plans %.0f | guides %.0f | lofts %.0f | nettoyage %.0f | final %.0f'
+                      % (t_calc, tt['plans'], tt['guides'], tt['lofts'], tt['clean'], tt['final']))
+            msg += '\n' + timing
+            log(timing)
             if stats['single'] is not None:
                 msg += '\nCorps unique « Branches » : %d branches fusionnées' % stats['single'][0]
                 if stats['lumps'] is not None:
