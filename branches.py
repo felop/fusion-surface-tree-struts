@@ -19,13 +19,13 @@ import time
 
 CMD_ID = 'voronoiBranchesCmd'
 MAX_POINTS = 500          # plafond de points par face
-SAMPLES_PER_POINT = 60    # échantillons par point pour estimer les cellules (uniformité)
+SAMPLES_PER_POINT = 40    # échantillons par point pour estimer les cellules (uniformité)
 MIN_SAMPLES = 1500
-NSEC = 7                  # sections intermédiaires par branche
+NSEC = 5                  # sections intermédiaires par branche
 RATIO = 1.0               # largeur / hauteur des sections
-N_ITER = 80               # itérations max de Lloyd
+N_ITER = 50               # itérations max de Lloyd
 TOL_CM = 5e-4             # arrêt si le plus grand déplacement < TOL_CM (5 µm)
-CHUNK = 8                 # branches traitées par paquet (guides + lofts, puis suppression groupée)
+CHUNK = 16                 # branches traitées par paquet (guides + lofts, puis suppression groupée)
 CLEAR_MARGIN = 0.01       # cm : marge entre le bord de l'empreinte et le bord de la face (0,1 mm)
 MIN_COS = 0.2             # borne de |e1.n| (inclinaison max ~78 deg)
 CURVE_PTS = 300           # échantillons par Bézier pour les profils
@@ -341,7 +341,8 @@ def compute_branches(faceA, faceB, u, density, ang_n, ang_p, sigma_rel, seed, pr
             key = frozenset(((tag, i), (tag2, j)))
             if key not in branches:
                 branches[key] = (sP[i], tP[j], sN[i], tN[j])
-    return {'nA': len(ptsA), 'nB': len(ptsB), 'branches': list(branches.values()),
+    gaps = [min(norm(sub(p, q)) for q in ptsB) for p in ptsA]
+    return {'nA': len(ptsA), 'nB': len(ptsB), 'branches': list(branches.values()), 'gap': (min(gaps), max(gaps)),
             'orphans': orphans, 'capped': capA or capB}
 
 
@@ -610,18 +611,33 @@ def _delete_quiet(obj):
 
 
 def merge_bodies(bm, bodies):
-    """Union successive de corps temporaires (disjoints : un seul corps multi-lobes si le
-    noyau l'accepte). Retourne (corps, liste des corps non fusionnés)."""
-    acc = bodies[0]
+    """Union par paires successives (arbre équilibré : bien plus rapide qu'une union
+    séquentielle). Retourne (corps, liste des corps non fusionnés)."""
+    level = list(bodies)
     left = []
-    for t in bodies[1:]:
-        try:
-            ok = bm.booleanOperation(acc, t, adsk.fusion.BooleanTypes.UnionBooleanType)
-        except Exception:
-            ok = False
-        if not ok:
-            left.append(t)
-    return acc, left
+    while len(level) > 1:
+        nxt = []
+        for i in range(0, len(level) - 1, 2):
+            try:
+                ok = bm.booleanOperation(level[i], level[i + 1], adsk.fusion.BooleanTypes.UnionBooleanType)
+            except Exception:
+                ok = False
+            nxt.append(level[i])
+            if not ok:
+                left.append(level[i + 1])
+        if len(level) % 2:
+            nxt.append(level[-1])
+        level = nxt
+    return level[0], left
+
+
+def _section_subsets(secs):
+    """Listes de sections à essayer pour le loft : toutes, une sur deux, puis extrémités + col."""
+    yield secs
+    n = len(secs)
+    if n > 4:
+        yield [secs[i] for i in range(n) if i % 2 == 0 or i == n - 1]
+        yield [secs[0], secs[n // 2], secs[-1]]
 
 
 def bulk_delete(design, entities):
@@ -651,8 +667,8 @@ def build_geometry(design, result, u, prm):
     tl = design.timeline
     start = tl.markerPosition
     bm = adsk.fusion.TemporaryBRepManager.get()
-    stats = {'built': 0, 'failed': 0, 'skipped': 0, 'error': '', 'single': None, 'cleaned': True,
-             'lumps': None, 'times': {'plans': 0.0, 'guides': 0.0, 'lofts': 0.0, 'clean': 0.0, 'final': 0.0}}
+    stats = {'built': 0, 'failed': 0, 'skipped': 0, 'retried': 0, 'error': '', 'single': None, 'cleaned': True,
+             'lumps': None, 'times': {'plans': 0.0, 'guides': 0.0, 'finish': 0.0, 'lofts': 0.0, 'clean': 0.0, 'final': 0.0}}
     T = stats['times']
     parametric = design.designType == adsk.fusion.DesignTypes.ParametricDesignType
 
@@ -690,32 +706,32 @@ def build_geometry(design, result, u, prm):
                 gbase = root.features.baseFeatures.add()
                 gbase.name = 'Sections guides (temporaire)'
                 gbase.startEdit()
-            names = {}
+            guides = {}                               # indice de branche -> corps-sections (dans l'ordre)
             try:
                 for bi in chunk:
-                    nm = []
                     try:
-                        for si, sec in enumerate(plans[bi]['sections']):
+                        bl = []
+                        for sec in plans[bi]['sections']:
                             fb = section_body(bm, sec)
-                            b = root.bRepBodies.add(fb, gbase) if gbase is not None else root.bRepBodies.add(fb)
-                            b.name = 'sec_%03d_%02d' % (bi, si)
-                            nm.append(b.name)
-                            guide_bodies.append(b)
+                            bl.append(root.bRepBodies.add(fb, gbase) if gbase is not None
+                                      else root.bRepBodies.add(fb))
+                        guides[bi] = bl
+                        guide_bodies.extend(bl)
                     except Exception as e:
                         stats['failed'] += 1
                         stats['error'] = stats['error'] or str(e)
-                        nm = []
-                    names[bi] = nm
             finally:
+                t1 = time.perf_counter()
                 if gbase is not None:
                     finish_edit_safe(gbase)
+                T['finish'] += time.perf_counter() - t1
             T['guides'] += time.perf_counter() - t0
 
             t0 = time.perf_counter()
             lofts = []
             loft_bodies = []
             for bi in chunk:
-                if not names.get(bi):
+                if bi not in guides:
                     done += 1
                     continue
                 pd.progress = done
@@ -723,21 +739,29 @@ def build_geometry(design, result, u, prm):
                 if pd.wasCancelled:
                     cancelled = True
                     break
-                try:
-                    inp = root.features.loftFeatures.createInput(
-                        adsk.fusion.FeatureOperations.NewBodyFeatureOperation)
-                    for nm in names[bi]:
-                        inp.loftSections.add(root.bRepBodies.itemByName(nm).faces.item(0))
-                    inp.isSolid = True
-                    lf = root.features.loftFeatures.add(inp)
+                lf, err = None, None
+                for sub_ in _section_subsets(guides[bi]):   # repli : moins de sections si le loft s'auto-coupe
+                    try:
+                        inp = root.features.loftFeatures.createInput(
+                            adsk.fusion.FeatureOperations.NewBodyFeatureOperation)
+                        for g in sub_:
+                            inp.loftSections.add(g.faces.item(0))
+                        inp.isSolid = True
+                        lf = root.features.loftFeatures.add(inp)
+                        break
+                    except Exception as e:
+                        err = err or str(e)
+                if lf is not None:
                     lofts.append(lf)
                     body = lf.bodies.item(0)
                     loft_bodies.append(body)
                     finals.append((bi, bm.copy(body)))
                     stats['built'] += 1
-                except Exception as e:
+                    if err:
+                        stats['retried'] += 1
+                else:
                     stats['failed'] += 1
-                    stats['error'] = stats['error'] or ('loft : ' + str(e))
+                    stats['error'] = stats['error'] or ('loft : ' + err)
                 done += 1
             T['lofts'] += time.perf_counter() - t0
 
@@ -913,9 +937,12 @@ class ExecuteHandler(adsk.core.CommandEventHandler):
                         'pour les congés.' % stats['skipped'])
             if stats['error']:
                 msg += '\nPremière erreur : ' + stats['error']
+            msg += '\nÉcart entre les faces : %.1f à %.1f mm' % (result['gap'][0] * 10.0, result['gap'][1] * 10.0)
+            if stats['retried']:
+                msg += '\n%d loft(s) refait(s) avec moins de sections (auto-intersection).' % stats['retried']
             tt = stats['times']
-            timing = ('Temps (s) : points %.0f | plans %.0f | guides %.0f | lofts %.0f | nettoyage %.0f | final %.0f'
-                      % (t_calc, tt['plans'], tt['guides'], tt['lofts'], tt['clean'], tt['final']))
+            timing = ('Temps (s) : points %.0f | plans %.0f | guides %.0f (dont finishEdit %.0f) | lofts %.0f | nettoyage %.0f | final %.0f'
+                      % (t_calc, tt['plans'], tt['guides'], tt['finish'], tt['lofts'], tt['clean'], tt['final']))
             msg += '\n' + timing
             log(timing)
             if stats['single'] is not None:
