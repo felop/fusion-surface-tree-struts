@@ -1,44 +1,13 @@
 # -*- coding: utf-8 -*-
 """
-Fusion 360 - Branches entre deux faces : points répartis par relaxation de Lloyd
-(type Voronoï), appariés par l'intersection de deux cônes, puis branches lisses
-construites par loft de sections elliptiques guidées par deux splines (haute / basse).
-
-Usage : Utilitaires > Scripts et compléments > Créer un script (Python), remplacer
-le contenu du .py par celui-ci, exécuter. Une boîte de dialogue s'ouvre.
-
-Appariement
-  Pour chaque point de départ P, les candidats Q de l'autre face sont dans
-  l'intersection de deux cônes de sommet P :
-    - cône "normal"     : axe = normale à la surface en P, demi-angle = ANGLE NORMAL
-    - cône "impression" : axe = sens d'impression (arête + Flip), ouvert vers le haut,
-                          demi-angle = ANGLE IMPRESSION
-  Parmi les candidats, loi gaussienne (slider σ) centrée sur le plus proche.
-
-Géométrie d'une branche P -> Q (repère e1 = axe, e2 = "haut" ⟂ e1 dans le plan (PQ, sens
-d'impression), e3 = e1 x e2)
-  Deux splines dans le plan (e1, e2) : "haute" (côté +e2) et "basse" (côté -e2).
-  Chacune :
-    - débute sur un point de contact C_P situé sur la droite (plan des e1,e2) ∩ (plan
-      tangent à la face A, décalé de DELTA), TANGENTE à
-      cette droite, à la distance  rho = (e/2)/|t.e2| + congé  de l'axe ;
-    - passe par le col M = milieu de PQ +/- (e/2) e2, tangente à PQ ;
-    - finit sur le point de contact C_Q (même construction sur la face B), tangente à la face.
-  Chaque spline = deux Béziers cubiques raccordés en G1 (poignées = TENSION x étendue ;
-  0.5523 donne des quarts d'ellipse).
-  Sections : ellipses normales à PQ, passant par les points haut / bas des deux splines
-  (demi-axe e2 = (h+ - h-)/2, demi-axe e3 = RATIO x demi-axe e2), plus deux ellipses
-  d'empreinte dans les plans tangents aux faces (décalage DELTA = 0 par défaut : le pied
-  s'appuie exactement sur le plan tangent, rien n'est enfoncé dans la matière). Loft par
-  sections seules (les rails de loft échouent fréquemment avec "the selected rail does not
-  touch all of the profiles").
-
-Regroupement : les lofts et leurs sections guides sont supprimés après coup ; il ne reste
-qu'UNE fonction de base "Branches" contenant soit un seul corps (multi-lobes), soit un corps
-par branche. Pas de composant (un document Part Design n'en accepte qu'un). Aucune jointure
-avec les faces A/B.
-
-Unités internes de l'API : centimètres (longueurs), radians (angles).
+Fusion 360 - Branches entre deux faces.
+Points répartis par relaxation de Lloyd (type Voronoï), appariés par l'intersection de deux
+cônes de sommet P (cône normal à la face, cône d'impression ouvert vers le haut), puis une
+branche lisse par paire, construite par loft de sections elliptiques guidées par deux
+splines (haute / basse, tangentes aux faces et au col).
+Usage : Utilitaires > Scripts et compléments > Créer un script (Python), coller, exécuter.
+Résultat : un seul corps « Branches » dans une fonction de base (aucune jointure avec A / B).
+Unités internes de l'API : centimètres, radians.
 """
 import adsk.core
 import adsk.fusion
@@ -49,9 +18,11 @@ import bisect
 import time
 
 CMD_ID = 'voronoiBranchesCmd'
-MAX_POINTS = 500          # plafond de points par face (Lloyd en Python pur)
+MAX_POINTS = 500          # plafond de points par face
 SAMPLES_PER_POINT = 60    # échantillons par point pour estimer les cellules (uniformité)
 MIN_SAMPLES = 1500
+NSEC = 7                  # sections intermédiaires par branche
+RATIO = 1.0               # largeur / hauteur des sections
 N_ITER = 80               # itérations max de Lloyd
 TOL_CM = 5e-4             # arrêt si le plus grand déplacement < TOL_CM (5 µm)
 CHUNK = 8                 # branches traitées par paquet (guides + lofts, puis suppression groupée)
@@ -445,8 +416,8 @@ def _frame(P, Q, nP, u):
     return e1, e2, cross(e1, e2)
 
 
-def _foot(R, n, e1, e2, e3, L, th, f, delta, q=1.0, clear=None):
-    """Empreinte d'une extrémité : plan tangent décalé de delta dans la matière.
+def _foot(R, n, e1, e2, e3, L, th, f, clear=None):
+    """Empreinte d'une extrémité, dans le plan tangent à la face.
     n = normale de la face orientée vers le vide. Retourne un dict :
       X    : intersection de l'axe avec le plan d'empreinte
       s    : abscisse de X le long de e1, relative à R
@@ -455,7 +426,6 @@ def _foot(R, n, e1, e2, e3, L, th, f, delta, q=1.0, clear=None):
     c = dot(e1, n)
     if abs(c) < MIN_COS:
         c = MIN_COS if c >= 0 else -MIN_COS
-    s = -delta / c
     t = unit(cross(n, e3))
     if dot(t, e2) < 0:
         t = neg(t)
@@ -466,12 +436,12 @@ def _foot(R, n, e1, e2, e3, L, th, f, delta, q=1.0, clear=None):
         rho = min(rho, 0.3 * L / abs(te1))
     rho_min = (th / 2.0) / te2_abs + 0.02
     if clear is not None:                    # l'empreinte (demi-axes rho et q*rho*|te2|) reste dans la face
-        k = max(1.0, q * abs(te2))
+        k = max(1.0, RATIO * abs(te2))
         rho = min(rho, (clear - CLEAR_MARGIN) / k)
         if rho < rho_min:
             raise BranchSkipped('empreinte hors de la face (trop près du bord)')
     rho = max(rho, rho_min)
-    return {'X': add(R, mul(e1, s)), 's': s, 't': t, 'te1': te1, 'te2': te2, 'rho': rho, 'n': n}
+    return {'X': R, 's': 0.0, 't': t, 'te1': te1, 'te2': te2, 'rho': rho, 'n': n}
 
 
 def _bezier(p0, p1, p2, p3, n):
@@ -545,7 +515,7 @@ def _ellipse_dict(center, normal, major, rmaj, rmin):
 
 def branch_sections(P, Q, nP, nQ, u, prm, cP=None, cQ=None):
     """Sections (ellipses) ordonnées de l'empreinte en P à l'empreinte en Q, + indicateurs.
-    prm : th (épaisseur au col), q (largeur/hauteur), f_lo, f_hi (congés), tau, delta, nsec."""
+    prm : th (épaisseur au col), f_lo, f_hi (congés), tau (tension)."""
     if dot(sub(Q, P), u) < 0:
         P, Q, nP, nQ, cP, cQ = Q, P, nQ, nP, cQ, cP
     L = norm(sub(Q, P))
@@ -554,9 +524,9 @@ def branch_sections(P, Q, nP, nQ, u, prm, cP=None, cQ=None):
         nP = neg(nP)
     if dot(e1, nQ) > 0:
         nQ = neg(nQ)
-    th, q, tau, delta = prm['th'], prm['q'], prm['tau'], prm['delta']
-    FP = _foot(P, nP, e1, e2, e3, L, th, prm['f_lo'], delta, q, cP)
-    FQ = _foot(Q, nQ, e1, e2, e3, L, th, prm['f_hi'], delta, q, cQ)
+    th, q, tau = prm['th'], RATIO, prm['tau']
+    FP = _foot(P, nP, e1, e2, e3, L, th, prm['f_lo'], cP)
+    FQ = _foot(Q, nQ, e1, e2, e3, L, th, prm['f_hi'], cQ)
 
     up = side_outline(+1, FP, FQ, L, th, tau)
     dn = side_outline(-1, FP, FQ, L, th, tau)
@@ -568,7 +538,7 @@ def branch_sections(P, Q, nP, nQ, u, prm, cP=None, cQ=None):
     if a_hi - a_lo < 0.1 * L:
         raise BranchSkipped('branche trop courte pour ces congés (réduire congés ou épaisseur)')
 
-    K = max(3, int(prm['nsec']))
+    K = NSEC
     stations = [a_lo + (a_hi - a_lo) * (1.0 - math.cos(math.pi * k / (K - 1))) / 2.0 for k in range(K)]
     if a_lo < L / 2.0 < a_hi:               # col exact
         stations.append(L / 2.0)
@@ -579,10 +549,7 @@ def branch_sections(P, Q, nP, nQ, u, prm, cP=None, cQ=None):
             kept.append(a)
 
     secs = []
-    # empreinte en P : ellipse dans le plan tangent décalé
-    for F, R, tag in ((FP, P, 'P'),):
-        w = unit(cross(F['n'], F['t']))
-        secs.append(_ellipse_dict(F['X'], F['n'], F['t'], F['rho'], q * F['rho'] * abs(F['te2'])))
+    secs.append(_ellipse_dict(FP['X'], FP['n'], FP['t'], FP['rho'], q * FP['rho'] * abs(FP['te2'])))
     for a in kept:
         bp = _b_at(up, iu0, iu1, a)
         bm = _b_at(dn, id0, id1, a)
@@ -666,7 +633,7 @@ def bulk_delete(design, entities):
     return ok
 
 
-def build_geometry(design, result, u, prm, with_points, single_body):
+def build_geometry(design, result, u, prm):
     """Par paquets de CHUNK branches : sections guides (corps-faces temporaires, une fonction
     de base) -> un loft par branche -> copie temporaire du résultat -> suppression GROUPÉE des
     lofts et des guides. Le document ne contient ainsi qu'une poignée de corps à la fois.
@@ -785,13 +752,10 @@ def build_geometry(design, result, u, prm, with_points, single_body):
             base.startEdit()
         try:
             bodies = [t for _, t in finals]
-            if single_body:
-                acc, left = merge_bodies(bm, bodies)
-                idx = dict((id(t), bi) for bi, t in finals)       # nom des corps non fusionnés
-                added = [(acc, 'Branches')] + [(t, 'Branche_%03d' % idx[id(t)]) for t in left]
-                stats['single'] = (len(bodies) - len(left), len(left))
-            else:
-                added = [(t, 'Branche_%03d' % bi) for bi, t in finals]
+            acc, left = merge_bodies(bm, bodies)
+            idx = dict((id(t), bi) for bi, t in finals)           # nom des corps non fusionnés
+            added = [(acc, 'Branches')] + [(t, 'Branche_%03d' % idx[id(t)]) for t in left]
+            stats['single'] = (len(bodies) - len(left), len(left))
             for t, name in added:
                 b = root.bRepBodies.add(t, base) if base is not None else root.bRepBodies.add(t)
                 b.name = name
@@ -804,18 +768,6 @@ def build_geometry(design, result, u, prm, with_points, single_body):
             if base is not None:
                 finish_edit_safe(base)
 
-    # --- 4) points de construction (optionnel)
-    if with_points:
-        seen = {}
-        for br in result['branches']:
-            for p in (br[0], br[1]):
-                k = (round(p[0], 6), round(p[1], 6), round(p[2], 6))
-                if k not in seen:
-                    inp = root.constructionPoints.createInput()
-                    inp.setByPoint(P3(p))
-                    cp = root.constructionPoints.add(inp)
-                    cp.name = 'Pt_%03d' % len(seen)
-                    seen[k] = cp
     T['final'] = time.perf_counter() - t0
 
     try:
@@ -850,25 +802,16 @@ class CreatedHandler(adsk.core.CommandCreatedEventHandler):
             inp.itemById('faceA').hasFocus = True
 
             inp.addBoolValueInput('flip', 'Inverser le sens (Flip)', True, '', False)
-            inp.addValueInput('density', 'Densité (points / cm²)', '', VI.createByReal(1.5))
-            sl = inp.addFloatSliderCommandInput('sigma', 'Dispersion de l\'arrivée σ (× espacement)',
-                                                '', 0.0, 5.0, True)
-            sl.valueOne = 0.5          # 0 = point admissible le plus proche
+            inp.addValueInput('density', 'Densité (points / cm²)', '', VI.createByReal(1.0))
+            inp.addValueInput('sigma', 'Dispersion σ de l\'arrivée (× espacement, 0 = plus proche)', '',
+                              VI.createByReal(1.0))
             inp.addValueInput('angN', 'Cône normal : demi-angle', 'deg', VI.createByString('60 deg'))
             inp.addValueInput('angP', 'Cône impression : demi-angle', 'deg', VI.createByString('45 deg'))
-
-            inp.addValueInput('th', 'Épaisseur au col (écart des deux splines)', 'mm', VI.createByString('2 mm'))
-            inp.addValueInput('q', 'Rapport largeur / hauteur des sections', '', VI.createByReal(1.0))
-            inp.addValueInput('flo', 'Congé BAS (au-delà du fût, sur la face)', 'mm', VI.createByString('3 mm'))
-            inp.addValueInput('fhi', 'Congé HAUT (au-delà du fût, sur la face)', 'mm', VI.createByString('2 mm'))
-            tl_ = inp.addFloatSliderCommandInput('tau', 'Tension des splines', '', 0.2, 0.9, True)
-            tl_.valueOne = 0.55       # 0.5523 = quarts d'ellipse
-            inp.addValueInput('delta', 'Décalage du plan de contact (0 = tangent exact à la face)', 'mm',
-                              VI.createByString('0 mm'))
-            inp.addIntegerSpinnerCommandInput('nsec', 'Sections intermédiaires', 3, 21, 1, 9)
-
-            inp.addBoolValueInput('single', 'Regrouper en un seul corps (sinon un corps par branche)', True, '', True)
-            inp.addBoolValueInput('cpoints', 'Créer les points de construction', True, '', False)
+            inp.addValueInput('th', 'Épaisseur au col', 'mm', VI.createByString('3 mm'))
+            inp.addValueInput('flo', 'Congé BAS (au-delà du fût, sur la face)', 'mm', VI.createByString('4 mm'))
+            inp.addValueInput('fhi', 'Congé HAUT (au-delà du fût, sur la face)', 'mm', VI.createByString('6 mm'))
+            inp.addValueInput('tau', 'Tension des splines (0.55 = arrondi, plus grand = plus carré)', '',
+                              VI.createByReal(0.55))
             inp.addIntegerSpinnerCommandInput('seed', 'Graine aléatoire', 0, 9999, 1, 1)
 
             h = ChangedHandler(); cmd.inputChanged.add(h); handlers.append(h)
@@ -915,7 +858,8 @@ class ValidateHandler(adsk.core.ValidateInputsEventHandler):
         try:
             inputs = args.inputs
             ok = all(inputs.itemById(i).selectionCount == 1 for i in ('faceA', 'faceB', 'edge'))
-            ok = ok and inputs.itemById('th').value > 0 and inputs.itemById('q').value > 0
+            ok = ok and inputs.itemById('th').value > 0 and 0.1 <= inputs.itemById('tau').value <= 1.0 \
+                and inputs.itemById('sigma').value >= 0
             args.areInputsValid = ok
         except Exception:
             args.areInputsValid = False
@@ -933,12 +877,9 @@ class ExecuteHandler(adsk.core.CommandEventHandler):
             u, _, _ = print_direction(edge, inputs.itemById('flip').value)
 
             prm = {'th': inputs.itemById('th').value,              # cm
-                   'q': inputs.itemById('q').value,
                    'f_lo': inputs.itemById('flo').value,
                    'f_hi': inputs.itemById('fhi').value,
-                   'tau': inputs.itemById('tau').valueOne,
-                   'delta': inputs.itemById('delta').value,
-                   'nsec': inputs.itemById('nsec').value}
+                   'tau': inputs.itemById('tau').value}
             ang_n = inputs.itemById('angN').value                  # radians
             # portée maximale de l'empreinte d'un pied (inclinaison jusqu'à ang_n) : les points
             # de départ sont placés à au moins cette distance du bord de la face
@@ -951,12 +892,11 @@ class ExecuteHandler(adsk.core.CommandEventHandler):
                 inputs.itemById('density').value,
                 ang_n,
                 inputs.itemById('angP').value,          # radians
-                inputs.itemById('sigma').valueOne,
+                inputs.itemById('sigma').value,
                 inputs.itemById('seed').value,
                 reach)
             t_calc = time.perf_counter() - t_calc
-            stats = build_geometry(design, result, u, prm, inputs.itemById('cpoints').value,
-                                   inputs.itemById('single').value)
+            stats = build_geometry(design, result, u, prm)
 
             msg = ('Points : %d (A), %d (B)\nBranches : %d (doublons fusionnés), loftées : %d, échecs : %d\n'
                    'Points sans candidat : %d (A), %d (B)'
