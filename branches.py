@@ -50,10 +50,10 @@ import time
 
 CMD_ID = 'voronoiBranchesCmd'
 MAX_POINTS = 500          # plafond de points par face (Lloyd en Python pur)
-SAMPLES_PER_POINT = 12    # échantillons par point pour estimer les cellules
+SAMPLES_PER_POINT = 60    # échantillons par point pour estimer les cellules (uniformité)
 MIN_SAMPLES = 1500
-N_ITER = 20               # itérations max de Lloyd
-TOL_CM = 2e-3             # arrêt si le plus grand déplacement < TOL_CM (20 µm)
+N_ITER = 80               # itérations max de Lloyd
+TOL_CM = 5e-4             # arrêt si le plus grand déplacement < TOL_CM (5 µm)
 CHUNK = 8                 # branches traitées par paquet (guides + lofts, puis suppression groupée)
 CLEAR_MARGIN = 0.03       # cm : marge entre le bord de l'empreinte et le bord de la face
 MIN_COS = 0.2             # borne de |e1.n| (inclinaison max ~78 deg)
