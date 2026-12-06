@@ -26,7 +26,7 @@ RATIO = 1.0               # largeur / hauteur des sections
 N_ITER = 80               # itérations max de Lloyd
 TOL_CM = 5e-4             # arrêt si le plus grand déplacement < TOL_CM (5 µm)
 CHUNK = 8                 # branches traitées par paquet (guides + lofts, puis suppression groupée)
-CLEAR_MARGIN = 0.03       # cm : marge entre le bord de l'empreinte et le bord de la face
+CLEAR_MARGIN = 0.01       # cm : marge entre le bord de l'empreinte et le bord de la face (0,1 mm)
 MIN_COS = 0.2             # borne de |e1.n| (inclinaison max ~78 deg)
 CURVE_PTS = 300           # échantillons par Bézier pour les profils
 
@@ -189,10 +189,10 @@ def face_boundary_points(face, spacing):
     return pts
 
 
-def make_clearance(face, reach):
-    """Fonction p -> distance (3D) au bord de la face, plafonnée à 2 x reach."""
-    cell = max(reach, 1e-3)
-    pts = face_boundary_points(face, cell / 5.0)
+def make_clearance(face, cell):
+    """Fonction p -> distance (3D) au bord de la face, plafonnée à 2 x cell
+    (cell >= portée maximale d'une empreinte)."""
+    pts = face_boundary_points(face, min(cell / 5.0, 0.1))
     if not pts:
         return lambda p: float('inf')
     grid = Grid(pts, cell)
@@ -241,18 +241,19 @@ def lloyd(face, samples, k, n_iter, tol, rng, h):
     return seeds
 
 
-def make_points(face, other_centroid, density, rng, reach):
-    """Points de Lloyd sur la face, dans la zone située à >= reach du bord (portée de
-    l'empreinte du pied : les tubes ne dépassent pas de la face), normales orientées vers
-    l'autre face et distances au bord. n = densité x aire utilisable."""
-    clearance = make_clearance(face, reach) if reach > 0 else (lambda p: float('inf'))
+def make_points(face, other_centroid, density, rng, r_min, cell):
+    """Points de Lloyd sur la zone de la face située à >= r_min du bord (r_min = plus petite
+    empreinte possible : épaisseur/2 + plus petit congé), normales orientées vers l'autre
+    face et distances au bord. n = densité x aire utilisable. La vérification exacte de
+    l'empreinte de chaque branche se fait à l'appariement (pick)."""
+    clearance = make_clearance(face, cell)
     n_full = density * face.area                               # face.area en cm²
     n_samples = max(MIN_SAMPLES, int(SAMPLES_PER_POINT * min(n_full, MAX_POINTS) / 0.6))
     samples = sample_face(face, n_samples, rng)
-    kept = [s for s in samples if clearance(s) >= reach]
+    kept = [s for s in samples if clearance(s) >= r_min]
     if len(kept) < 30:
         raise ValueError('face trop petite pour l\'empreinte des pieds (aucune zone à plus de %.1f mm '
-                         'du bord) : réduire les congés ou l\'épaisseur' % (reach * 10.0))
+                         'du bord) : réduire les congés ou l\'épaisseur' % (r_min * 10.0))
     frac = len(kept) / float(len(samples))
     n = int(round(n_full * frac))
     capped = n > MAX_POINTS
@@ -274,13 +275,15 @@ def make_points(face, other_centroid, density, rng, reach):
     return pts, normals, clr, capped
 
 
-def pick(P, n, targets, u, cos_n, cos_p, sigma, rng):
+def pick(P, n, cP, targets, tN, tC, u, cos_n, cos_p, sigma, rng, prm):
     """Indice du point d'arrivée parmi les candidats de l'intersection des deux cônes.
 
     Loi : gaussienne isotrope (distance 3D sur la face cible, ~ normale 2D) centrée sur
     le candidat admissible le plus proche de P, tronquée à l'intersection des cônes :
         w_j = exp(-|Q_j - Q_0|^2 / (2 sigma^2)),   Q_0 = candidat le plus proche.
-    sigma = 0 -> toujours le plus proche ; sigma grand -> uniforme sur les candidats."""
+    sigma = 0 -> toujours le plus proche ; sigma grand -> uniforme sur les candidats.
+    Un candidat n'est admissible que si les deux empreintes (calculées exactement pour cette
+    branche : demi-épaisseur / cos(inclinaison) + congé) restent dans leur face."""
     cands = []
     for j, Q in enumerate(targets):
         d = sub(Q, P)
@@ -291,6 +294,9 @@ def pick(P, n, targets, u, cos_n, cos_p, sigma, rng):
             continue
         if dot(d, u) < cos_p * L:      # hors du cône d'impression (sommet en P, vers le haut)
             continue
+        feet = branch_feet(P, Q, n, tN[j], u, prm)
+        if feet[0]['rho'] > cP - CLEAR_MARGIN or feet[1]['rho'] > tC[j] - CLEAR_MARGIN:
+            continue                   # une empreinte dépasserait de sa face
         cands.append((L, j))
     if not cands:
         return None
@@ -309,15 +315,15 @@ def pick(P, n, targets, u, cos_n, cos_p, sigma, rng):
     return cands[-1][1]
 
 
-def compute_branches(faceA, faceB, u, density, ang_n, ang_p, sigma_rel, seed, reach):
-    """Branches = liste de (P, Q, nP, nQ, cP, cQ) ; P = sommet du cône (extrémité basse),
-    cP / cQ = distance de P / Q au bord de leur face. sigma_rel : écart-type de la loi
+def compute_branches(faceA, faceB, u, density, ang_n, ang_p, sigma_rel, seed, prm, cell):
+    """Branches = liste de (P, Q, nP, nQ) ; P = sommet du cône (extrémité basse). sigma_rel : écart-type de la loi
     d'arrivée, en multiples de l'espacement moyen h des points."""
     rng = random.Random(seed)
     cA = tup(faceA.centroid)
     cB = tup(faceB.centroid)
-    ptsA, nrmA, clrA, capA = make_points(faceA, cB, density, rng, reach)
-    ptsB, nrmB, clrB, capB = make_points(faceB, cA, density, rng, reach)
+    r_min = prm['th'] / 2.0 + min(prm['f_lo'], prm['f_hi']) + CLEAR_MARGIN
+    ptsA, nrmA, clrA, capA = make_points(faceA, cB, density, rng, r_min, cell)
+    ptsB, nrmB, clrB, capB = make_points(faceB, cA, density, rng, r_min, cell)
     cos_n = math.cos(ang_n)
     cos_p = math.cos(ang_p)
     h = math.sqrt(0.5 * (faceA.area / len(ptsA) + faceB.area / len(ptsB)))
@@ -328,13 +334,13 @@ def compute_branches(faceA, faceB, u, density, ang_n, ang_p, sigma_rel, seed, re
     for tag, sP, sN, sC, tag2, tP, tN, tC in (('A', ptsA, nrmA, clrA, 'B', ptsB, nrmB, clrB),
                                               ('B', ptsB, nrmB, clrB, 'A', ptsA, nrmA, clrA)):
         for i in range(len(sP)):
-            j = pick(sP[i], sN[i], tP, u, cos_n, cos_p, sigma, rng)
+            j = pick(sP[i], sN[i], sC[i], tP, tN, tC, u, cos_n, cos_p, sigma, rng, prm)
             if j is None:
                 orphans[tag] += 1
                 continue
             key = frozenset(((tag, i), (tag2, j)))
             if key not in branches:
-                branches[key] = (sP[i], tP[j], sN[i], tN[j], sC[i], tC[j])
+                branches[key] = (sP[i], tP[j], sN[i], tN[j])
     return {'nA': len(ptsA), 'nB': len(ptsB), 'branches': list(branches.values()),
             'orphans': orphans, 'capped': capA or capB}
 
@@ -416,7 +422,7 @@ def _frame(P, Q, nP, u):
     return e1, e2, cross(e1, e2)
 
 
-def _foot(R, n, e1, e2, e3, L, th, f, clear=None):
+def _foot(R, n, e1, e2, e3, L, th, f):
     """Empreinte d'une extrémité, dans le plan tangent à la face.
     n = normale de la face orientée vers le vide. Retourne un dict :
       X    : intersection de l'axe avec le plan d'empreinte
@@ -435,11 +441,6 @@ def _foot(R, n, e1, e2, e3, L, th, f, clear=None):
     if abs(te1) > 1e-9:
         rho = min(rho, 0.3 * L / abs(te1))
     rho_min = (th / 2.0) / te2_abs + 0.02
-    if clear is not None:                    # l'empreinte (demi-axes rho et q*rho*|te2|) reste dans la face
-        k = max(1.0, RATIO * abs(te2))
-        rho = min(rho, (clear - CLEAR_MARGIN) / k)
-        if rho < rho_min:
-            raise BranchSkipped('empreinte hors de la face (trop près du bord)')
     rho = max(rho, rho_min)
     return {'X': R, 's': 0.0, 't': t, 'te1': te1, 'te2': te2, 'rho': rho, 'n': n}
 
@@ -513,20 +514,26 @@ def _ellipse_dict(center, normal, major, rmaj, rmin):
     return {'c': center, 'n': normal, 'major': unit(major), 'rmaj': rmaj, 'rmin': rmin}
 
 
-def branch_sections(P, Q, nP, nQ, u, prm, cP=None, cQ=None):
-    """Sections (ellipses) ordonnées de l'empreinte en P à l'empreinte en Q, + indicateurs.
-    prm : th (épaisseur au col), f_lo, f_hi (congés), tau (tension)."""
-    if dot(sub(Q, P), u) < 0:
-        P, Q, nP, nQ, cP, cQ = Q, P, nQ, nP, cQ, cP
+def branch_feet(P, Q, nP, nQ, u, prm):
+    """Empreintes (FP bas, FQ haut) d'une branche P (bas) -> Q (haut), + repère."""
     L = norm(sub(Q, P))
     e1, e2, e3 = _frame(P, Q, nP, u)
     if dot(e1, nP) < 0:
         nP = neg(nP)
     if dot(e1, nQ) > 0:
         nQ = neg(nQ)
+    FP = _foot(P, nP, e1, e2, e3, L, prm['th'], prm['f_lo'])
+    FQ = _foot(Q, nQ, e1, e2, e3, L, prm['th'], prm['f_hi'])
+    return FP, FQ, L, (e1, e2, e3)
+
+
+def branch_sections(P, Q, nP, nQ, u, prm):
+    """Sections (ellipses) ordonnées de l'empreinte en P à l'empreinte en Q, + indicateurs.
+    prm : th (épaisseur au col), f_lo, f_hi (congés), tau (tension)."""
+    if dot(sub(Q, P), u) < 0:
+        P, Q, nP, nQ = Q, P, nQ, nP
+    FP, FQ, L, (e1, e2, e3) = branch_feet(P, Q, nP, nQ, u, prm)
     th, q, tau = prm['th'], RATIO, prm['tau']
-    FP = _foot(P, nP, e1, e2, e3, L, th, prm['f_lo'], cP)
-    FQ = _foot(Q, nQ, e1, e2, e3, L, th, prm['f_hi'], cQ)
 
     up = side_outline(+1, FP, FQ, L, th, tau)
     dn = side_outline(-1, FP, FQ, L, th, tau)
@@ -652,9 +659,9 @@ def build_geometry(design, result, u, prm):
     # --- 1) plans (pur Python)
     t0 = time.perf_counter()
     plans = []
-    for (P, Q, nP, nQ, cP, cQ) in result['branches']:
+    for (P, Q, nP, nQ) in result['branches']:
         try:
-            plans.append(branch_sections(P, Q, nP, nQ, u, prm, cP, cQ))
+            plans.append(branch_sections(P, Q, nP, nQ, u, prm))
         except BranchSkipped:
             stats['skipped'] += 1
         except Exception as e:
@@ -881,10 +888,9 @@ class ExecuteHandler(adsk.core.CommandEventHandler):
                    'f_hi': inputs.itemById('fhi').value,
                    'tau': inputs.itemById('tau').value}
             ang_n = inputs.itemById('angN').value                  # radians
-            # portée maximale de l'empreinte d'un pied (inclinaison jusqu'à ang_n) : les points
-            # de départ sont placés à au moins cette distance du bord de la face
+            # portée maximale d'une empreinte (inclinaison jusqu'à ang_n) : plafond du calcul de distance au bord
             cos_t = max(math.cos(min(ang_n, math.radians(75.0))), 0.26)
-            reach = (prm['th'] / 2.0) / cos_t + max(prm['f_lo'], prm['f_hi']) + CLEAR_MARGIN
+            cell = (prm['th'] / 2.0) / cos_t + max(prm['f_lo'], prm['f_hi']) + CLEAR_MARGIN
 
             t_calc = time.perf_counter()
             result = compute_branches(
@@ -894,7 +900,7 @@ class ExecuteHandler(adsk.core.CommandEventHandler):
                 inputs.itemById('angP').value,          # radians
                 inputs.itemById('sigma').value,
                 inputs.itemById('seed').value,
-                reach)
+                prm, cell)
             t_calc = time.perf_counter() - t_calc
             stats = build_geometry(design, result, u, prm)
 
@@ -903,7 +909,7 @@ class ExecuteHandler(adsk.core.CommandEventHandler):
                    % (result['nA'], result['nB'], len(result['branches']), stats['built'],
                       stats['failed'], result['orphans']['A'], result['orphans']['B']))
             if stats['skipped']:
-                msg += ('\n%d branche(s) écartée(s) : empreinte hors de la face ou branche trop courte '
+                msg += ('\n%d branche(s) écartée(s) : branche trop courte '
                         'pour les congés.' % stats['skipped'])
             if stats['error']:
                 msg += '\nPremière erreur : ' + stats['error']
